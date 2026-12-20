@@ -1,5 +1,5 @@
 // MUST BE ON LINE 1: Load environment variables before anything else
-    if (process.env.NODE_ENV !== 'production') {
+    if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
         require('dotenv').config();
     }
     
@@ -10,10 +10,12 @@
     const helmet = require('helmet');
     const dns = require('node:dns');
     
-    const cronController = require('./controllers/cronJobs');
-    const omniWebhooks = require('./routes/omniWebhooks');
+    // Keep public DNS override only outside Vercel (helps local Windows querySrv lookups)
+    if (!process.env.VERCEL) {
+        dns.setServers(['1.1.1.1', '8.8.8.8']);
+    }
     
-    dns.setServers(['1.1.1.1', '8.8.8.8']);
+    const omniWebhooks = require('./routes/omniWebhooks');
     
     const app = express();
     
@@ -21,12 +23,21 @@
     app.set('trust proxy', 1);
     
     // --- 1. CORS CONFIGURATION ---
-    const allowedOrigins = [
-        process.env.FRONTEND_URL,
-    ].filter(Boolean);
+    const allowedOrigins = (process.env.FRONTEND_URL || '')
+        .split(',')
+        .map((origin) => origin.trim().replace(/\/$/, ''))
+        .filter(Boolean);
     
     const corsOptions = {
-        origin: allowedOrigins,
+        origin: (origin, callback) => {
+            // Allow non-browser requests (webhooks, curl, health checks)
+            if (!origin) return callback(null, true);
+            const normalizedOrigin = origin.replace(/\/$/, '');
+            if (allowedOrigins.includes(normalizedOrigin)) {
+                return callback(null, true);
+            }
+            return callback(new Error(`CORS blocked for origin: ${origin}`));
+        },
         methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
         credentials: true,
     };
@@ -44,8 +55,14 @@
     }));
     app.use(express.urlencoded({ extended: true, limit: '1mb' }));
     
+    // --- LIGHTWEIGHT ROUTES (NO DB / NO RATE LIMIT) ---
+    app.get('/favicon.ico', (req, res) => res.status(204).end());
+    
+    app.get('/', (req, res) => {
+        res.json({ message: "Expert Academy API is live", status: 200 });
+    });
+    
     // --- 3. GLOBAL BASELINE RATE LIMITER ---
-    // Route-specific limiters (login, OTP, AI, uploads) live inside their respective routers.
     const globalApiLimiter = rateLimit({
         windowMs: 15 * 60 * 1000, // 15 minutes
         max: 300, // 300 requests per IP per 15 mins
@@ -63,6 +80,9 @@
     
     const connectDB = async () => {
         if (mongoose.connection.readyState === 1) return;
+        if (!process.env.MONGO_URI) {
+            throw new Error("MONGO_URI environment variable is missing.");
+        }
     
         if (!dbPromise) {
             dbPromise = mongoose.connect(process.env.MONGO_URI, {
@@ -82,8 +102,6 @@
     };
     
     app.use(async (req, res, next) => {
-        // Skip DB check for simple health check
-        if (req.path === '/') return next();
         try {
             await connectDB();
             next();
@@ -104,13 +122,17 @@
     app.use('/api/lms', require('./routes/lmsRoutes'));
     app.use('/api', require('./routes/quizRoutes'));
     app.use('/api/whatsapp', require('./routes/whatsappRoutes'));
-    app.get('/api/cron/monthly-report', cronController.triggerMonthlyReport);
     app.use('/webhooks', omniWebhooks);
     app.use('/api', require('./routes/certificateRoutes'));
     
-    // Health Check
-    app.get('/', (req, res) => {
-        res.json({ message: "Expert Academy API is live", status: 200 });
+    // Lazy-load cronJobs only when this endpoint is invoked
+    app.get('/api/cron/monthly-report', (req, res, next) => {
+        try {
+            const cronController = require('./controllers/cronJobs');
+            return Promise.resolve(cronController.triggerMonthlyReport(req, res, next)).catch(next);
+        } catch (err) {
+            return next(err);
+        }
     });
     
     // --- 6. 404 CATCH-ALL ---
@@ -120,10 +142,9 @@
     
     // --- 7. GLOBAL ERROR HANDLER ---
     app.use((err, req, res, next) => {
-        const statusCode = err.status || 500;
+        const statusCode = err.status || (err.message?.startsWith('CORS blocked') ? 403 : 500);
         console.error(`[Error ${statusCode}]: ${err.message}`);
     
-        // Hide internal error details in production for 500-level errors
         const safeMessage =
             statusCode < 500 || process.env.NODE_ENV !== 'production'
                 ? err.message
@@ -136,7 +157,7 @@
     });
     
     // --- 8. STARTUP LOGIC (Local / Dedicated Worker VM vs Serverless) ---
-    if (process.env.NODE_ENV !== 'production' || process.env.RUN_WORKERS === 'true') {
+    if (!process.env.VERCEL && (process.env.NODE_ENV !== 'production' || process.env.RUN_WORKERS === 'true')) {
         const PORT = process.env.PORT || 5000;
         app.listen(PORT, async () => {
             console.log(`🚀 Expert Academy API running on port ${PORT}`);
