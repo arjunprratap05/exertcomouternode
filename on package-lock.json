@@ -1,0 +1,31 @@
+[33mcommit 547da49058e7e496cdbe8afc329cb7f86d28243c[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mmain[m[33m, [m[1;31morigin/main[m[33m)[m
+Author: ARJUN PRRATAP <arjunprratap05>
+Date:   Sun Dec 20 15:12:14 2026 +0530
+
+    Final Commit
+
+[1mdiff --git a/vercel.json b/vercel.json[m
+[1mindex 5c94408..8fdc588 100644[m
+[1m--- a/vercel.json[m
+[1m+++ b/vercel.json[m
+[36m@@ -3,14 +3,15 @@[m
+   "builds": [[m
+     {[m
+       "src": "server.js",[m
+[31m-      "use": "@vercel/node"[m
+[32m+[m[32m      "use": "@vercel/node",[m
+[32m+[m[32m      "config": {[m
+[32m+[m[32m        "includeFiles": [[m
+[32m+[m[32m          "node_modules/semver/**"[m
+[32m+[m[32m        ][m
+[32m+[m[32m      }[m
+     }[m
+   ],[m
+   "routes": [[m
+[31m-    {[m
+[31m-      "src": "/api/(.*)",[m
+[31m-      "dest": "server.js"[m
+[31m-    },[m
+     {[m
+       "src": "/(.*)",[m
+       "dest": "server.js"[m

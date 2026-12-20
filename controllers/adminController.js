@@ -6,8 +6,7 @@ const Batch = require('../models/Batch');
 const jwt = require('jsonwebtoken');
 const Message = require('../models/Message');
 const axios = require('axios');
-const Coupon = require('../models/Coupon'); 
-const pdfParse = require('pdf-parse'); 
+const Coupon = require('../models/Coupon');
 const IntelDirectory = require('../models/IntelDirectory');
 const AITrainingLog = require('../models/AITrainingLog');
 const crypto = require('crypto');
@@ -19,7 +18,7 @@ const safeCompare = (userInput, actualEnvValue) => {
     if (!userInput || !actualEnvValue) return false;
     const userBuffer = Buffer.from(String(userInput));
     const actualBuffer = Buffer.from(String(actualEnvValue));
-    
+
     if (userBuffer.length !== actualBuffer.length) {
         crypto.timingSafeEqual(actualBuffer, actualBuffer);
         return false;
@@ -27,33 +26,56 @@ const safeCompare = (userInput, actualEnvValue) => {
     return crypto.timingSafeEqual(userBuffer, actualBuffer);
 };
 
-const { 
-    publishAuditLog, publishEmailJob, publishWhatsAppJob, publishIntelLog, publishTrainingEpisode 
+const {
+    publishAuditLog, publishEmailJob, publishWhatsAppJob, publishIntelLog, publishTrainingEpisode
 } = require('../services/queueService');
 
 const { tokenize, findBestStudentMatch, getTopFewShotExamples } = require('../utils/aiAlgorithms');
 
-// --- PUPPETEER SINGLETON PATTERN (OOM PREVENTION) ---
-const puppeteer = require('puppeteer-extra');
-const StealthPlugin = require('puppeteer-extra-plugin-stealth');
-puppeteer.use(StealthPlugin());
-
+// --- PUPPETEER SINGLETON PATTERN (LAZY-LOADED OFF SERVERLESS BOOT) ---
 let globalBrowser = null;
+let puppeteerClient = null;
+
 const initBrowser = async () => {
-    if (!globalBrowser) {
-        globalBrowser = await puppeteer.launch({ 
-            headless: true, 
-            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage'] 
+    // Skip headless Chromium on Vercel serverless; OSINT callers fall back to Tavily
+    if (process.env.VERCEL) return null;
+
+    const isConnected =
+        globalBrowser &&
+        (typeof globalBrowser.isConnected === 'function'
+            ? globalBrowser.isConnected()
+            : Boolean(globalBrowser.connected));
+
+    if (!isConnected) {
+        if (!puppeteerClient) {
+            const puppeteer = require('puppeteer-extra');
+            const StealthPlugin = require('puppeteer-extra-plugin-stealth');
+            puppeteer.use(StealthPlugin());
+            puppeteerClient = puppeteer;
+        }
+
+        globalBrowser = await puppeteerClient.launch({
+            headless: true,
+            args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         });
+
+        if (typeof globalBrowser.on === 'function') {
+            globalBrowser.on('disconnected', () => {
+                globalBrowser = null;
+            });
+        }
     }
+
+    return globalBrowser;
 };
-initBrowser();
 
 async function scrapeLinkedInPublic(url) {
     let page;
     try {
-        if (!globalBrowser) await initBrowser();
-        page = await globalBrowser.newPage();
+        const browser = await initBrowser();
+        if (!browser) return null;
+
+        page = await browser.newPage();
         await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
         await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
 
@@ -68,7 +90,7 @@ async function scrapeLinkedInPublic(url) {
         await page.close();
         return profileData;
     } catch (err) {
-        if (page) await page.close();
+        if (page) await page.close().catch(() => {});
         return null;
     }
 }
@@ -76,10 +98,12 @@ async function scrapeLinkedInPublic(url) {
 async function scrapePhonePublic(phone) {
     let page;
     try {
-        if (!globalBrowser) await initBrowser();
-        page = await globalBrowser.newPage();
+        const browser = await initBrowser();
+        if (!browser) return null;
+
+        page = await browser.newPage();
         await page.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
-        
+
         const localPhone = phone.replace('+91', '').replace(/[^0-9]/g, '');
         await page.goto(`https://www.findandtrace.com/trace-mobile-number-location?mobilenumber=${localPhone}`, { waitUntil: 'domcontentloaded', timeout: 15000 });
 
@@ -94,7 +118,7 @@ async function scrapePhonePublic(phone) {
         await page.close();
         return phoneIntel;
     } catch (err) {
-        if (page) await page.close();
+        if (page) await page.close().catch(() => {});
         return null;
     }
 }
@@ -104,7 +128,7 @@ async function scrapePhonePublic(phone) {
 exports.adminLogin = async (req, res) => {
     try {
         const { username, password } = req.body;
-        
+
         if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
             return res.status(400).json({ success: false, message: "Invalid payload format." });
         }
@@ -120,50 +144,50 @@ exports.adminLogin = async (req, res) => {
 
         if (role) {
             const token = jwt.sign(
-                { role, username: username.trim() }, 
-                process.env.JWT_SECRET, 
+                { role, username: username.trim() },
+                process.env.JWT_SECRET,
                 { expiresIn: '12h', algorithm: 'HS256' }
             );
             return res.status(200).json({ success: true, token, role });
         }
 
         return res.status(401).json({ success: false, message: "Invalid Credentials" });
-    } catch (err) { 
+    } catch (err) {
         console.error("ADMIN_LOGIN_ERROR:", err.message);
-        return res.status(500).json({ success: false, message: "Server Error" }); 
+        return res.status(500).json({ success: false, message: "Server Error" });
     }
 };
 
 exports.updateStudentPayment = async (req, res) => {
     try {
         const { id } = req.params;
-        const { amountPaid, paymentLog } = req.body; 
+        const { amountPaid, paymentLog } = req.body;
         const student = await Student.findByIdAndUpdate(id, { amountPaid });
-        
+
         if (!student) return res.status(404).json({ success: false });
 
         publishAuditLog({
             action: "Payment Updated",
-            performedBy: req.user?.role?.toUpperCase(), 
+            performedBy: req.user?.role?.toUpperCase(),
             targetName: student.name,
             details: `Received ₹${paymentLog?.amount || 0} via ${paymentLog?.mode || 'N/A'}`
         });
-        
-        res.json({ success: true }); 
+
+        res.json({ success: true });
     } catch (err) { res.status(500).json({ success: false }); }
 };
 
 exports.updateEnquiryStatus = async (req, res) => {
     try {
         const { id } = req.params;
-        const { enrolled, reason } = req.body; 
+        const { enrolled, reason } = req.body;
         const inquiry = await Inquiry.findByIdAndUpdate(id, { enrolled }, { new: true });
-        
+
         if (!inquiry) return res.status(404).json({ success: false });
 
         publishAuditLog({
             action: enrolled ? "Lead Conversion" : "Lead Rejected",
-            performedBy: req.user?.role?.toUpperCase(), 
+            performedBy: req.user?.role?.toUpperCase(),
             targetName: inquiry.name,
             details: enrolled ? "Converted to student" : `Reason: ${reason || 'N/A'}`
         });
@@ -244,8 +268,8 @@ exports.getAuditLogs = async (req, res) => {
 exports.approveStudent = async (req, res) => {
     try {
         const { id } = req.params;
-        const { transactionId } = req.body; 
-        
+        const { transactionId } = req.body;
+
         const student = await Student.findById(id);
         if (!student) return res.status(404).json({ message: "Student not found" });
 
@@ -295,11 +319,11 @@ exports.createBatch = async (req, res) => {
         const batchData = { ...req.body, lastModifiedBy: req.user?.username || 'Admin' };
         const newBatch = new Batch(batchData);
         await newBatch.save();
-        
+
         publishAuditLog({ action: "Batch Created", performedBy: req.user?.role?.toUpperCase() || 'ADMIN', targetName: req.body.batchCode, details: `Created by staff: ${req.user?.username || 'Admin'}` });
         res.status(201).json({ success: true, data: newBatch });
-    } catch (err) { 
-        res.status(400).json({ success: false, message: "Sync Failed: Batch Code must be unique" }); 
+    } catch (err) {
+        res.status(400).json({ success: false, message: "Sync Failed: Batch Code must be unique" });
     }
 };
 
@@ -324,7 +348,7 @@ exports.grantPortalAccess = async (req, res) => {
         const student = await Student.findById(req.params.id);
         if (!student) return res.status(404).json({ success: false, message: "Student not found" });
 
-        student.isApproved = true; 
+        student.isApproved = true;
         await student.save();
 
         publishAuditLog({ action: "Portal Access Activated", performedBy: req.user?.username || "System", targetName: student.name, details: `Account enabled manually/auto for ID: ${student._id}` });
@@ -336,7 +360,7 @@ exports.updateLedger = async (req, res) => {
     try {
         const { id } = req.params;
         const { amountPaid, totalFee, auditAction, targetName } = req.body;
-        
+
         const updateData = {};
         if (amountPaid !== undefined) updateData.amountPaid = amountPaid;
         if (totalFee !== undefined) updateData.totalFee = totalFee;
@@ -345,7 +369,7 @@ exports.updateLedger = async (req, res) => {
         if (!updatedStudent) return res.status(404).json({ success: false, message: "Student not found" });
 
         const userRole = req.user?.role ? req.user.role.charAt(0).toUpperCase() + req.user.role.slice(1) : "Admin";
-        const adminIdentifier = req.user?.name || userRole;
+        const adminIdentifier = req.user?.name || req.user?.username || userRole;
 
         publishAuditLog({ performedBy: adminIdentifier, action: auditAction || "Ledger Updated", targetName: targetName || updatedStudent.name, timestamp: new Date() });
         res.status(200).json({ success: true, message: "Ledger synchronized successfully", data: updatedStudent });
@@ -507,6 +531,7 @@ exports.handleAdminChat = async (req, res) => {
         if (file && file.data) {
             sendLiveStatus("Analyzing attached PDF document...");
             try {
+                const pdfParse = require('pdf-parse');
                 const base64Data = file.data.replace(/^data:application\/pdf;base64,/, '');
                 const buffer = Buffer.from(base64Data, 'base64');
                 // [OPTIMIZED] Limit PDF parsing to 5 pages max to prevent event-loop freezing
@@ -600,7 +625,7 @@ OUTPUT FORMAT (JSON ONLY):
         ];
 
         const aiResponse = await axios.post(
-            'https://openrouter.ai/api/v1/chat/completions', 
+            'https://openrouter.ai/api/v1/chat/completions',
             { model: "openrouter/free", messages: messages, temperature: 0.1 },
             { headers: { "Authorization": `Bearer ${process.env.OPENROUTER_API_KEY}`, "Content-Type": "application/json" } }
         );
@@ -621,7 +646,7 @@ OUTPUT FORMAT (JSON ONLY):
         try {
             let cleanText = aiText.replace(/```json/gi, '').replace(/```/g, '').trim();
             const jsonMatch = cleanText.match(/\{[\s\S]*\}/);
-            
+
             if (!jsonMatch) {
                 agentCommand = { action: "ASK_CLARIFICATION", parameters: { replyText: cleanText } };
             } else {
@@ -630,7 +655,7 @@ OUTPUT FORMAT (JSON ONLY):
                 agentCommand = JSON.parse(jsonString);
             }
         } catch (parseError) {
-            agentCommand = { action: "ASK_CLARIFICATION", parameters: { replyText: "I encountered a formatting glitch. Could you provide those details again?" }};
+            agentCommand = { action: "ASK_CLARIFICATION", parameters: { replyText: "I encountered a formatting glitch. Could you provide those details again?" } };
         }
 
         sendLiveStatus(`Executing Command: ${agentCommand.action.replace('_', ' ')}...`);
@@ -640,7 +665,7 @@ OUTPUT FORMAT (JSON ONLY):
         let executionSucceeded = false;
 
         switch (agentCommand.action) {
-            
+
             case "CREATE_COUPON":
                 if (!agentCommand.parameters.couponCode || !agentCommand.parameters.discountValue || !agentCommand.parameters.courseCode) {
                     finalReply = "I need a bit more information. Could you confirm the exact coupon code name, the discount value, and the target course?";
@@ -650,7 +675,7 @@ OUTPUT FORMAT (JSON ONLY):
                 const targetCode = agentCommand.parameters.couponCode.toUpperCase().trim();
                 // [SECURITY] Safe regex escaping
                 const existingCoupon = await Coupon.findOne({ code: { $regex: new RegExp('^' + escapeRegex(targetCode) + '$', 'i') } });
-                
+
                 if (existingCoupon) {
                     finalReply = `I'm sorry, but the code **${existingCoupon.code}** is already in use. Please provide a different code.`;
                     break;
@@ -660,18 +685,18 @@ OUTPUT FORMAT (JSON ONLY):
                 let normalizedType = (agentCommand.parameters.discountType || "PERCENTAGE").toUpperCase();
                 if (normalizedType === "PERCENT") normalizedType = "PERCENTAGE";
 
-                await Coupon.create({ 
-                    code: targetCode, 
+                await Coupon.create({
+                    code: targetCode,
                     discountValue: agentCommand.parameters.discountValue || 0,
-                    discountType: normalizedType, 
+                    discountType: normalizedType,
                     courseCode: agentCommand.parameters.courseCode.toUpperCase(),
-                    maxUsage: agentCommand.parameters.maxUsage || 100, 
+                    maxUsage: agentCommand.parameters.maxUsage || 100,
                     validFrom: new Date(),
-                    isActive: true, 
-                    validTo: parsedExpiry, 
+                    isActive: true,
+                    validTo: parsedExpiry,
                     description: agentCommand.parameters.description || `Generated by AI.`
-                }); 
-                
+                });
+
                 let symbol = normalizedType === "PERCENTAGE" ? "%" : "₹";
                 finalReply = `✅ **Coupon Created!** I've set up **${targetCode}** for ${symbol}${agentCommand.parameters.discountValue} off the ${agentCommand.parameters.courseCode} program. It is active and ready to use.`;
                 executionSucceeded = true;
@@ -682,7 +707,7 @@ OUTPUT FORMAT (JSON ONLY):
                     finalReply = "Which student would you like me to unlock the portal for?";
                     break;
                 }
-                
+
                 // [SECURITY] Protect against ReDoS from AI output
                 const safeNamePortal = escapeRegex(agentCommand.parameters.studentName);
                 let portalStudent = await Student.findOne({ name: new RegExp(safeNamePortal, 'i') });
@@ -712,7 +737,7 @@ OUTPUT FORMAT (JSON ONLY):
                     finalReply = "To update the ledger, I'll need both the student's name and the exact payment amount.";
                     break;
                 }
-                
+
                 // [SECURITY] Protect against ReDoS from AI output
                 const safeNameLedger = escapeRegex(targetStudentName);
                 let foundStudent = await Student.findOne({ name: new RegExp(safeNameLedger, 'i') });
@@ -742,10 +767,10 @@ OUTPUT FORMAT (JSON ONLY):
                 break;
 
             case "WEB_RESEARCH":
-                sendLiveStatus("Searching the global web & gathering intel..."); 
+                sendLiveStatus("Searching the global web & gathering intel...");
                 const wantsDiagram = /(diagram|image|picture|visual|draw|graph|chart|architecture)/i.test(sanitizedMessage);
                 const tavilyResponse = await axios.post('https://api.tavily.com/search', {
-                    api_key: process.env.TAVILY_API_KEY, query: agentCommand.parameters.query || sanitizedMessage, 
+                    api_key: process.env.TAVILY_API_KEY, query: agentCommand.parameters.query || sanitizedMessage,
                     search_depth: "advanced", include_answer: true, include_images: wantsDiagram, max_results: 3
                 });
                 finalReply = tavilyResponse.data?.answer || "Research completed, but no summary returned.";
@@ -754,15 +779,15 @@ OUTPUT FORMAT (JSON ONLY):
                 break;
 
             case "PHONE_LOOKUP":
-                sendLiveStatus("Running strict deterministic OSINT on phone number..."); 
+                sendLiveStatus("Running strict deterministic OSINT on phone number...");
                 try {
                     let phone = agentCommand.parameters.phoneNumber || "";
-                    phone = phone.replace(/[^0-9+]/g, ''); 
+                    phone = phone.replace(/[^0-9+]/g, '');
                     if (phone.length === 10) phone = `+91${phone}`;
 
                     const telecomData = await scrapePhonePublic(phone);
                     const webFootprint = await axios.post('https://api.tavily.com/search', {
-                        api_key: process.env.TAVILY_API_KEY, query: `"${phone}" OR "${phone.replace('+91', '')}"`, search_depth: "basic", include_answer: false 
+                        api_key: process.env.TAVILY_API_KEY, query: `"${phone}" OR "${phone.replace('+91', '')}"`, search_depth: "basic", include_answer: false
                     });
 
                     let report = `Here is what I found for **${phone}**:\n\n`;
@@ -771,7 +796,7 @@ OUTPUT FORMAT (JSON ONLY):
                     } else {
                         report += `📍 **Network:** Provider hidden.\n\n`;
                     }
-                    
+
                     if (webFootprint.data?.results && webFootprint.data.results.length > 0) {
                         const snippets = webFootprint.data.results.slice(0, 2).map(r => `- ${r.content}`).join('\n\n');
                         report += `🌐 **Web Footprint:**\n${snippets}`;
@@ -791,7 +816,7 @@ OUTPUT FORMAT (JSON ONLY):
                 sendLiveStatus("Extracting live profile data...");
                 try {
                     let liQuery = agentCommand.parameters.query || sanitizedMessage;
-                    
+
                     if (liQuery.includes('linkedin.com/in/')) {
                         const cleanUrl = liQuery.match(/https?:\/\/[^\s"]+/)?.[0] || liQuery;
                         const scrapedData = await scrapeLinkedInPublic(cleanUrl);
@@ -804,7 +829,7 @@ OUTPUT FORMAT (JSON ONLY):
                             const tavilyFallback = await axios.post('https://api.tavily.com/search', {
                                 api_key: process.env.TAVILY_API_KEY, query: `"${cleanUrl}"`, search_depth: "advanced", include_answer: false
                             });
-                            
+
                             if (tavilyFallback.data?.results && tavilyFallback.data.results.length > 0) {
                                 finalReply = `💼 **LinkedIn Data:**\n\n${tavilyFallback.data.results[0].content}`;
                             } else {
@@ -815,17 +840,17 @@ OUTPUT FORMAT (JSON ONLY):
                         const liResponse = await axios.post('https://api.tavily.com/search', {
                             api_key: process.env.TAVILY_API_KEY, query: `site:linkedin.com/in/ "${liQuery}"`, search_depth: "advanced", include_answer: false
                         });
-                        
+
                         if (liResponse.data?.results && liResponse.data.results.length > 0) {
                             finalReply = `💼 **LinkedIn Search:**\n\n${liResponse.data.results[0].title}\n${liResponse.data.results[0].content}`;
                         } else {
                             finalReply = `I couldn't find a matching LinkedIn profile.`;
                         }
                     }
-                    
+
                     publishIntelLog({ searchType: "LINKEDIN_RESEARCH", queryTarget: liQuery, extractedData: finalReply });
                     executionSucceeded = true;
-                } catch(e) {
+                } catch (e) {
                     finalReply = "I ran into an issue pulling the LinkedIn data.";
                 }
                 break;
@@ -877,7 +902,7 @@ exports.toggleCouponStatus = async (req, res) => {
         }
 
         await publishAuditLog({
-            performedBy: req.user.name || req.user.role,
+            performedBy: req.user?.name || req.user?.username || req.user?.role || 'ADMIN',
             action: coupon.isActive ? 'COUPON_ACTIVATED' : 'COUPON_DEACTIVATED',
             targetName: coupon.code,
             timestamp: new Date()
@@ -892,6 +917,26 @@ exports.toggleCouponStatus = async (req, res) => {
 // 2. Revoke Faculty / Employee ID (When Employee Leaves)
 exports.revokeInstructorId = async (req, res) => {
     try {
+        let Instructor;
+        let AdminUser = null;
+
+        try {
+            Instructor = require('../models/Instructor');
+        } catch {
+            return res.status(500).json({
+                success: false,
+                message: 'Instructor model not found. Verify ../models/Instructor path and casing.'
+            });
+        }
+
+        try {
+            AdminUser = require('../models/AdminUser');
+        } catch {
+            AdminUser = null;
+        }
+
+        const operator = req.user?.name || req.user?.username || req.user?.role || 'ADMIN';
+
         const instructor = await Instructor.findByIdAndUpdate(
             req.params.id,
             {
@@ -899,7 +944,7 @@ exports.revokeInstructorId = async (req, res) => {
                     status: 'Revoked',
                     isActive: false,
                     revokedAt: new Date(),
-                    revokedBy: req.user.name || req.user.role
+                    revokedBy: operator
                 }
             },
             { new: true }
@@ -918,7 +963,7 @@ exports.revokeInstructorId = async (req, res) => {
         }
 
         await publishAuditLog({
-            performedBy: req.user.name || req.user.role,
+            performedBy: operator,
             action: 'FACULTY_ID_REVOKED',
             targetName: `${instructor.name} (${instructor.phone})`,
             timestamp: new Date()
