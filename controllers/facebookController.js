@@ -1,6 +1,6 @@
-const axios = require('axios');
-const Inquiry = require('../models/Inquiry');
-const { sendInquiryEmail } = require('../services/mailService');
+// controllers/facebookController.js
+const crypto = require('crypto');
+const { publishFacebookLeadJob } = require('../services/queueService');
 
 // 1. VERIFY WEBHOOK (Required for Meta Setup)
 exports.verifyWebhook = (req, res) => {
@@ -8,65 +8,61 @@ exports.verifyWebhook = (req, res) => {
     const token = req.query['hub.verify_token'];
     const challenge = req.query['hub.challenge'];
 
-    if (mode && token === process.env.FB_VERIFY_TOKEN) {
+    // Verify token matches your .env securely
+    if (mode === 'subscribe' && token === process.env.FB_VERIFY_TOKEN) {
+        console.log("✅ Facebook Webhook Verified.");
         res.status(200).send(challenge);
     } else {
         res.sendStatus(403);
     }
 };
 
-// 2. RECEIVE LEAD DATA
-exports.handleLeadWebhook = async (req, res) => {
+// 2. RECEIVE LEAD DATA & OFFLOAD TO REDIS QUEUE
+exports.handleLeadWebhook = (req, res) => {
     try {
         const body = req.body;
+        const signature = req.headers['x-hub-signature-256'];
 
-        if (body.object === 'page') {
-            for (const entry of body.entry) {
-                for (const change of entry.changes) {
-                    if (change.field === 'leadgen') {
-                        const leadId = change.value.leadgen_id;
-                        await processFacebookLead(leadId);
-                    }
-                }
-            }
+        // 1. SECURITY: Verify Payload Origin (Prevents Fake Leads & Spam)
+        if (!signature) {
+            console.warn("Unauthorized FB Webhook: Missing Signature");
+            return res.sendStatus(401);
         }
+
+        // Calculate expected signature using your Facebook App Secret
+        const expectedSignature = 'sha256=' + crypto
+            .createHmac('sha256', process.env.FB_APP_SECRET) 
+            .update(JSON.stringify(body))
+            .digest('hex');
+
+        if (signature !== expectedSignature) {
+            console.warn("Unauthorized FB Webhook: Signature Mismatch");
+            return res.sendStatus(401);
+        }
+
+        // 2. Acknowledge Receipt IMMEDIATELY (Only after confirming it's genuinely from Meta)
         res.status(200).send('EVENT_RECEIVED');
+
+        // 3. Process Payload & Dispatch to Queue (Fire-and-forget)
+        if (body.object === 'page') {
+            body.entry.forEach(entry => {
+                if (entry.changes) {
+                    entry.changes.forEach(change => {
+                        if (change.field === 'leadgen') {
+                            const leadId = change.value.leadgen_id;
+                            
+                            // FIX: Removed 'await' to prevent sequential blocking. 
+                            // This pushes all leads to Upstash Redis in parallel in the background.
+                            publishFacebookLeadJob({ leadId }).catch(err => {
+                                console.error(`Failed to queue FB Lead ${leadId}:`, err.message);
+                            });
+                        }
+                    });
+                }
+            });
+        }
     } catch (err) {
-        res.sendStatus(500);
+        console.error("Facebook Webhook Intake Error:", err.message);
+        if (!res.headersSent) res.sendStatus(500);
     }
 };
-
-// 3. FETCH LEAD DETAILS FROM META API
-async function processFacebookLead(leadId) {
-    try {
-        const response = await axios.get(
-            `https://graph.facebook.com/v19.0/${leadId}?access_token=${process.env.FB_PAGE_ACCESS_TOKEN}`
-        );
-
-        const { field_data } = response.data;
-        
-        // Map Facebook form fields to your Inquiry Model
-        const leadInfo = {};
-        field_data.forEach(item => {
-            if (item.name === 'full_name') leadInfo.name = item.values[0];
-            if (item.name === 'email') leadInfo.email = item.values[0];
-            if (item.name === 'phone_number') leadInfo.phone = item.values[0];
-        });
-
-        // Save to your "My Inquiry" section
-        const newInquiry = await Inquiry.create({
-            name: leadInfo.name || "Meta Prospect",
-            email: leadInfo.email || "Not Provided",
-            phone: leadInfo.phone,
-            course: "Interested via Meta Ads",
-            source: 'Facebook', // Strictly tagged for your Admin Dashboard
-            leadId: leadId // Prevents duplicates
-        });
-
-        await sendInquiryEmail(newInquiry);
-        console.log(`Lead from Facebook saved: ${newInquiry.name}`);
-
-    } catch (error) {
-        console.error("Meta API Fetch Error:", error.message);
-    }
-}

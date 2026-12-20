@@ -10,7 +10,7 @@ const openai = new OpenAI({
     baseURL: 'https://openrouter.ai/api/v1',
     apiKey: process.env.OPENROUTER_API_KEY,
     defaultHeaders: {
-        'HTTP-Referer': 'https://exertcomouternode.vercel.app', 
+        'HTTP-Referer': 'https://expertcomputeracademy.com', // Updated to production domain
         'X-Title': 'ECA Live Agent'
     }
 });
@@ -43,26 +43,16 @@ async function analyzeStudentDeepML(messageText, history) {
 
 exports.processAiResponse = async (studentPhone, messageText) => {
     try {
-        const student = await Student.findOne({ phone: studentPhone });
-        const history = await Message.find({ phoneNumber: studentPhone }).sort({ timestamp: -1 }).limit(10);
+        // OPTIMIZATION 1: Parallelize Database Reads & Add .lean() for speed
+        const [student, history] = await Promise.all([
+            Student.findOne({ phone: studentPhone }).lean(),
+            Message.find({ phoneNumber: studentPhone }).sort({ timestamp: -1 }).limit(10).lean()
+        ]);
+
         const formattedHistory = history.reverse().map(msg => ({
             role: msg.sender === 'student' ? 'user' : 'assistant',
             content: msg.text
         }));
-
-        // 1. Run Deep ML analysis on incoming message & history
-        const mlInsights = await analyzeStudentDeepML(messageText, formattedHistory);
-
-        // Update student profile with latest ML scoring in MongoDB
-        await Student.updateOne(
-            { phone: studentPhone },
-            { 
-                $set: { 
-                    sentiment: mlInsights.sentiment, 
-                    conversionProbability: mlInsights.conversionProbability 
-                } 
-            }
-        );
 
         // Format Tech Courses for AI
         const techString = courseData.techCoursesData.map(c => 
@@ -92,15 +82,26 @@ exports.processAiResponse = async (studentPhone, messageText) => {
         
         Keep answers short, friendly, and formatted nicely for WhatsApp.`;
 
-        // 2. Call OpenRouter for the main agent response
-        const completion = await openai.chat.completions.create({
-            model: 'openai/gpt-4o', 
-            messages: [{ role: 'system', content: systemPrompt }, ...formattedHistory]
+        // OPTIMIZATION 2: Execute both AI Models CONCURRENTLY to slash WhatsApp response latency
+        const chatCompletionPromise = openai.chat.completions.create({
+            model: 'openrouter/free', // Recommendation: use 4o-mini for chatbots to save 90% cost vs 4o
+            messages: [{ role: 'system', content: systemPrompt }, ...formattedHistory, { role: 'user', content: messageText }]
         });
+
+        const mlInsightsPromise = analyzeStudentDeepML(messageText, formattedHistory);
+
+        // Wait for both models to finish
+        const [completion, mlInsights] = await Promise.all([chatCompletionPromise, mlInsightsPromise]);
+
+        // Background update for ML insights (Fire and Forget to save time)
+        Student.updateOne(
+            { phone: studentPhone },
+            { $set: { sentiment: mlInsights.sentiment, conversionProbability: mlInsights.conversionProbability } }
+        ).catch(err => console.warn("Failed to save ML insights:", err.message));
 
         const aiReply = completion.choices[0].message.content;
         
-        // Parse for secret JSON command (Extract Name / Urgency)
+        // Parse for secret JSON command
         const commandRegex = /\|\|\|(.*?)\|\|\|/;
         const match = aiReply.match(commandRegex);
         let finalMessage = aiReply;
@@ -108,17 +109,35 @@ exports.processAiResponse = async (studentPhone, messageText) => {
         if (match) {
             try {
                 const command = JSON.parse(match[1]);
+                
+                // SECURITY FIX 1: Strict Allowlist (Defeats Prompt Injection Database Takeover)
                 if (command.update) {
-                    await Student.findOneAndUpdate({ phone: studentPhone }, { $set: command.update });
+                    const allowedFields = ['name', 'leadStatus'];
+                    const safeUpdatePayload = {};
+                    
+                    for (const field of allowedFields) {
+                        if (command.update[field] !== undefined) {
+                            safeUpdatePayload[field] = String(command.update[field]); // Coerce to string to prevent NoSQL injection
+                        }
+                    }
+
+                    // Only update if the AI extracted safe, permitted fields
+                    if (Object.keys(safeUpdatePayload).length > 0) {
+                        await Student.updateOne({ phone: studentPhone }, { $set: safeUpdatePayload });
+                    }
                 }
+                
                 finalMessage = aiReply.replace(commandRegex, '').trim();
             } catch (err) {
-                console.error("AI Command parse error:", err);
+                console.error("AI Command parse error:", err.message);
             }
         }
 
-        await Message.create({ phoneNumber: studentPhone, sender: 'bot', text: finalMessage });
-        await sendWhatsAppMessage(studentPhone, finalMessage);
+        // OPTIMIZATION 3: Parallelize saving the message and sending the WhatsApp API request
+        await Promise.all([
+            Message.create({ phoneNumber: studentPhone, sender: 'bot', text: finalMessage }),
+            sendWhatsAppMessage(studentPhone, finalMessage)
+        ]);
 
     } catch (error) {
         console.error('AI Processing Error:', error);

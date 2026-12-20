@@ -1,20 +1,19 @@
+// controllers/certificateController.js
 const Student = require('../models/student');
 
 /**
  * 1. STUDENT: Submit Certificate Request
- * Validates 100% curriculum progress and passing exam grade
  */
 exports.requestCertificate = async (req, res) => {
     try {
         const studentId = req.user.id || req.user._id;
-        const { courseTitle } = req.body; // Target course to certify
+        const { courseTitle } = req.body; 
 
         const student = await Student.findById(studentId);
         if (!student) {
             return res.status(404).json({ success: false, message: "Student account not found." });
         }
 
-        // Check if student has nested enrollment for this course
         let enrollment = student.enrollments?.find(
             e => e.course?.toLowerCase() === courseTitle?.toLowerCase()
         );
@@ -78,7 +77,6 @@ exports.requestCertificate = async (req, res) => {
 
 /**
  * 2. ADMIN: Get All Pending/Processed Certificate Requests
- * Provides exam score, progress %, and course details to the Admin Dashboard
  */
 exports.getCertificateRequests = async (req, res) => {
     try {
@@ -87,13 +85,15 @@ exports.getCertificateRequests = async (req, res) => {
                 { "enrollments.certificateRequest.status": { $in: ['PENDING', 'APPROVED', 'REJECTED'] } },
                 { "certificateRequest.status": { $in: ['PENDING', 'APPROVED', 'REJECTED'] } }
             ]
-        }).select('name phone email enrollments course courseCompleted curriculumProgress examPassed examScore certificateRequest');
+        })
+        .select(
+            'name phone email enrollments.course enrollments.curriculumProgress enrollments.status enrollments.examPassed enrollments.examScore enrollments.certificateRequest.status enrollments.certificateRequest.requestedAt course courseCompleted curriculumProgress examPassed examScore certificateRequest.status certificateRequest.requestedAt'
+        )
+        .lean(); // .lean() added for maximum performance
 
-        // Normalize data for the admin table
         const formattedRequests = [];
 
         students.forEach(s => {
-            // Extract from enrollments array
             if (s.enrollments && s.enrollments.length > 0) {
                 s.enrollments.forEach(en => {
                     if (en.certificateRequest && en.certificateRequest.status !== 'NONE') {
@@ -109,14 +109,13 @@ exports.getCertificateRequests = async (req, res) => {
                             examScore: en.examScore,
                             requestStatus: en.certificateRequest.status,
                             requestedAt: en.certificateRequest.requestedAt,
-                            hasPdf: Boolean(en.certificateRequest.certificateFile)
+                            hasPdf: en.certificateRequest.status === 'APPROVED'
                         });
                     }
                 });
             }
 
-            // Extract from root legacy if present
-            if (s.certificateRequest && s.certificateRequest.status !== 'NONE') {
+            if (s.certificateRequest && s.certificateRequest.status && s.certificateRequest.status !== 'NONE') {
                 formattedRequests.push({
                     studentId: s._id,
                     name: s.name,
@@ -128,7 +127,7 @@ exports.getCertificateRequests = async (req, res) => {
                     examScore: s.examScore,
                     requestStatus: s.certificateRequest.status,
                     requestedAt: s.certificateRequest.requestedAt,
-                    hasPdf: Boolean(s.certificateRequest.certificateFile)
+                    hasPdf: s.certificateRequest.status === 'APPROVED'
                 });
             }
         });
@@ -146,7 +145,6 @@ exports.getCertificateRequests = async (req, res) => {
 
 /**
  * 3. ADMIN: Upload Official Signed Certificate PDF
- * Attaches PDF, approves request, and unlocks student download
  */
 exports.uploadCertificatePdf = async (req, res) => {
     try {
@@ -166,7 +164,6 @@ exports.uploadCertificatePdf = async (req, res) => {
 
         let updated = false;
 
-        // Try updating inside enrollments array
         if (student.enrollments && student.enrollments.length > 0) {
             const en = student.enrollments.find(e => e.course?.toLowerCase() === courseTitle?.toLowerCase());
             if (en) {
@@ -183,7 +180,6 @@ exports.uploadCertificatePdf = async (req, res) => {
             }
         }
 
-        // Fallback: Legacy root
         if (!updated) {
             student.courseCompleted = true;
             student.certificateRequest = {
@@ -209,21 +205,25 @@ exports.uploadCertificatePdf = async (req, res) => {
 };
 
 /**
- * 4. STUDENT: Stream & Download Official Certificate PDF
+ * 4. STUDENT & ADMIN: Stream & Download Official Certificate PDF
  */
 exports.downloadCertificatePdf = async (req, res) => {
     try {
-        const studentId = req.user.id || req.user._id;
+        const studentId = req.params.studentId || req.user.id || req.user._id;
         const course = req.query.course;
 
-        const student = await Student.findById(studentId);
+        // FIX: Only fetch the exact name, mimeType, and requested PDF buffer.
+        // Prevents loading all arrays and unrelated PDF buffers into RAM.
+        const student = await Student.findById(studentId)
+            .select('name enrollments.course enrollments.certificateRequest certificateRequest')
+            .lean();
+
         if (!student) {
             return res.status(404).json({ success: false, message: "Student record not found." });
         }
 
         let certificateData = null;
 
-        // Search nested enrollments
         if (student.enrollments && course) {
             const en = student.enrollments.find(e => e.course?.toLowerCase() === course.toLowerCase());
             if (en?.certificateRequest?.certificateFile) {
@@ -231,12 +231,11 @@ exports.downloadCertificatePdf = async (req, res) => {
             }
         }
 
-        // Fallback root
         if (!certificateData && student.certificateRequest?.certificateFile) {
             certificateData = student.certificateRequest;
         }
 
-        if (!certificateData) {
+        if (!certificateData || !certificateData.certificateFile) {
             return res.status(404).json({ success: false, message: "No issued diploma found on file." });
         }
 

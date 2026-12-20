@@ -1,33 +1,45 @@
-const { GoogleGenAI } = require('@google/genai');
+// services/assistantService.js
+const { OpenAI } = require('openai');
 
-// Initialize Gemini with your free API key
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+// 1. Initialize OpenAI pointing to OpenRouter
+const openai = new OpenAI({ 
+    baseURL: 'https://openrouter.ai/api/v1',
+    apiKey: process.env.OPENROUTER_API_KEY,
+    defaultHeaders: {
+        'HTTP-Referer': 'https://expertcomputeracademy.com', // Replace with your production domain
+        'X-Title': 'ECA Live Agent'
+    }
+});
 
-// Define tools/functions the AI can call to fetch exact database information
-const academyTools = [{
-    functionDeclarations: [
-        {
+// 2. Format tools using the standard OpenAI JSON Schema
+const academyTools = [
+    {
+        type: 'function',
+        function: {
             name: 'get_academy_courses',
             description: 'Get a list of available tech and university programs offered at Expert Computer Academy.',
-            parameters: { type: 'OBJECT', properties: {} }
-        },
-        {
+            parameters: { type: 'object', properties: {} }
+        }
+    },
+    {
+        type: 'function',
+        function: {
             name: 'capture_lead_details',
             description: 'Save or update the user name, contact details (phone or email), and course interest once provided.',
             parameters: {
-                type: 'OBJECT',
+                type: 'object',
                 properties: {
-                    name: { type: 'STRING', description: 'The name of the user' },
-                    contact: { type: 'STRING', description: 'Phone number or email address' },
-                    course: { type: 'STRING', description: 'Target course or program discussed' }
+                    name: { type: 'string', description: 'The name of the user' },
+                    contact: { type: 'string', description: 'Phone number or email address' },
+                    course: { type: 'string', description: 'Target course or program discussed' }
                 },
                 required: ['name', 'contact']
             }
         }
-    ]
-}];
+    }
+];
 
-// Execute local backend functions when Gemini requests tool usage
+// Execute local backend functions
 async function executeToolCall(name, args) {
     if (name === 'get_academy_courses') {
         return JSON.stringify({
@@ -43,70 +55,90 @@ async function executeToolCall(name, args) {
 
 exports.getBotReply = async (message, session) => {
     try {
-        // 1. Construct chat history format for Gemini
-        const formattedHistory = session.history.map(h => ({
-            role: h.role === 'assistant' ? 'model' : 'user',
-            parts: [{ text: h.content }]
+        // SECURITY FIX 1: Truncate message to prevent Token Exhaustion attacks
+        const safeMessage = typeof message === 'string' ? message.substring(0, 500) : "Hello";
+
+        // OPTIMIZATION: Sliding Window Context (Keep only last 10 messages)
+        const recentHistory = (session.history || []).slice(-10);
+        
+        // Construct chat history format for OpenAI/OpenRouter
+        const formattedMessages = recentHistory.map(h => ({
+            role: h.role === 'assistant' ? 'assistant' : 'user',
+            content: h.content
         }));
 
-        // 2. Initialize the chat session with the friendly system instructions
-        const chatSessionInstance = ai.chats.create({
-            model: 'gemini-3.6-flash',
-            history: formattedHistory,
-            config: {
-                systemInstruction: `You are the professional and friendly AI Admissions Desk for Expert Computer Academy in Patna. 
-                Your goals are:
-                1. Answer questions about courses politely and concisely.
-                2. Naturally collect the user's Name, Phone Number, and Course of Interest.
-                3. If the user provides their name but not their contact number, kindly ask for it (e.g., "Nice to meet you, [Name]! Could you share your WhatsApp number or email so our senior counselor can send you the course syllabus?").
-                4. Never be pushy, but always guide the conversation toward booking a free counseling session or capturing their contact info.`,
-                tools: academyTools
-            }
+        const systemInstruction = `You are the professional and friendly AI Admissions Desk for Expert Computer Academy in Patna. 
+        Your goals are:
+        1. Answer questions about courses politely and concisely.
+        2. Naturally collect the user's Name, Phone Number, and Course of Interest using the capture_lead_details tool.
+        3. If the user provides their name but not their contact number, kindly ask for it.
+        4. Never be pushy, but always guide the conversation toward booking a free counseling session.`;
+
+        const messagesPayload = [
+            { role: 'system', content: systemInstruction },
+            ...formattedMessages,
+            { role: 'user', content: safeMessage }
+        ];
+
+        // 3. First API Call to OpenRouter
+        const response = await openai.chat.completions.create({
+            model: 'google/gemini-2.5-flash:free', // Highly capable FREE model on OpenRouter for tool calling
+            messages: messagesPayload,
+            tools: academyTools,
+            tool_choice: 'auto'
         });
 
-        // 3. FIXED: Wrap the user message in the required { message } object
-        let response = await chatSessionInstance.sendMessage({ message: message });
-
+        const responseMessage = response.choices[0].message;
         let extractedData = {};
 
-        // 4. Check if Gemini wants to invoke a tool (e.g., getting courses or saving lead)
-        if (response.functionCalls && response.functionCalls.length > 0) {
-            const call = response.functionCalls[0];
-            const toolResultString = await executeToolCall(call.name, call.args);
-            const toolResultJson = JSON.parse(toolResultString);
+        // 4. Check if the AI decided to call a tool
+        if (responseMessage.tool_calls && responseMessage.tool_calls.length > 0) {
+            
+            // Append the AI's tool call request to the conversation history
+            messagesPayload.push(responseMessage); 
 
-            if (call.name === 'capture_lead_details') {
-                extractedData = call.args; // Passes name, contact, course back to controller
+            // Process all tool calls (OpenAI supports parallel tool calling)
+            for (const toolCall of responseMessage.tool_calls) {
+                const args = JSON.parse(toolCall.function.arguments);
+                const toolResultString = await executeToolCall(toolCall.function.name, args);
+
+                if (toolCall.function.name === 'capture_lead_details') {
+                    extractedData = args; // Pass data back to controller
+                }
+
+                // Append the local execution result back to the conversation
+                messagesPayload.push({
+                    role: 'tool',
+                    tool_call_id: toolCall.id,
+                    name: toolCall.function.name,
+                    content: toolResultString
+                });
             }
 
-            // 5. FIXED: Wrap the tool response in the required { message } object array
-            const finalResponse = await chatSessionInstance.sendMessage({
-                message: [{
-                    functionResponse: {
-                        name: call.name,
-                        response: toolResultJson
-                    }
-                }]
+            // 5. Second API Call: Let the AI generate a final natural text reply based on the tool results
+            const finalResponse = await openai.chat.completions.create({
+                model: 'google/gemini-2.5-flash:free',
+                messages: messagesPayload
             });
 
             return {
-                reply: finalResponse.text,
+                reply: finalResponse.choices[0].message.content,
                 extracted: extractedData
             };
         }
 
-        // 6. Basic heuristic fallback extraction if user types info naturally
-        if (message.includes("@") || /\d{10}/.test(message)) {
-            extractedData.contact = message.trim();
+        // 6. Basic heuristic fallback extraction if no tool was called
+        if (safeMessage.includes("@") || /\d{10}/.test(safeMessage)) {
+            extractedData.contact = safeMessage.trim();
         }
 
         return {
-            reply: response.text,
+            reply: responseMessage.content,
             extracted: extractedData
         };
 
     } catch (error) {
-        console.error("Gemini Service Error:", error);
+        console.error("OpenRouter Assistant Error:", error);
         return {
             reply: "I'm having a brief connection pause. Please feel free to call our Patna center at 7282983335!",
             extracted: null

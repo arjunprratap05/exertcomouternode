@@ -1,8 +1,14 @@
+// controllers/quizController.js
 const { Quiz, QuizAttempt } = require('../models/Quiz');
 const AuditLog = require('../models/AuditLog');
+const Student = require('../models/student');
 const pdfParse = require('pdf-parse');
 const axios = require('axios');
- // [ADMIN] Create a new quiz with answers & log it
+
+// ==========================================
+// ADMIN: QUIZ MANAGEMENT
+// ==========================================
+
 exports.createQuiz = async (req, res) => {
     try {
         const newQuiz = await Quiz.create({ ...req.body, status: 'LOCKED' });
@@ -13,7 +19,6 @@ exports.createQuiz = async (req, res) => {
         const formattedRole = rawRole.charAt(0).toUpperCase() + rawRole.slice(1);
         const adminIdentifier = `${formattedRole} (${username})`;
 
-        // Write to your exact AuditLog schema
         await AuditLog.create({
             action: "Quiz Deployed",
             performedBy: adminIdentifier, 
@@ -27,154 +32,34 @@ exports.createQuiz = async (req, res) => {
     }
 };
 
-// [ADMIN] Get all quizzes (Includes answers for the admin dashboard)
+// [OPTIMIZED] O(1) Batched query for Admin Dashboard
 exports.getAdminQuizzes = async (req, res) => {
     try {
-        const quizzes = await Quiz.find().sort({ createdAt: -1 });
+        // 1. Fetch quizzes as lightweight JS objects (.lean())
+        const quizzes = await Quiz.find().sort({ createdAt: -1 }).lean();
+        const quizIds = quizzes.map(q => q._id);
 
-        // Enrich quizzes with attempt and pass analytics
-        const quizzesWithAnalytics = await Promise.all(quizzes.map(async (quiz) => {
-            const attempts = await QuizAttempt.find({ quizId: quiz._id });
+        // 2. Fetch ALL attempts for these quizzes in a SINGLE query
+        const allAttempts = await QuizAttempt.find({ quizId: { $in: quizIds } })
+            .select('quizId studentId score') 
+            .lean();
+
+        // 3. Process relationships in memory safely
+        const quizzesWithAnalytics = quizzes.map(quiz => {
+            const quizAttempts = allAttempts.filter(a => a.quizId.toString() === quiz._id.toString());
             
-            // Calculate UNIQUE students who attempted (so 3 retakes = 1 student)
-            const uniqueStudentsAttempted = new Set(attempts.map(a => a.studentId.toString())).size;
-
-            // Calculate UNIQUE students who passed
-            const passingScore = Math.ceil(quiz.questions.length * 0.6); // 60% passing threshold
-            const passedAttempts = attempts.filter(a => a.score >= passingScore);
-            const uniqueStudentsPassed = new Set(passedAttempts.map(a => a.studentId.toString())).size;
+            const passingScore = Math.ceil((quiz.questions?.length || 0) * 0.6);
+            const passedAttempts = quizAttempts.filter(a => a.score >= passingScore);
 
             return {
-                ...quiz.toObject(),
-                studentsAttempted: uniqueStudentsAttempted,
-                studentsPassed: uniqueStudentsPassed,
-                totalAttempts: attempts.length
+                ...quiz,
+                studentsAttempted: new Set(quizAttempts.map(a => a.studentId.toString())).size,
+                studentsPassed: new Set(passedAttempts.map(a => a.studentId.toString())).size,
+                totalAttempts: quizAttempts.length
             };
-        }));
+        });
 
         res.status(200).json({ success: true, data: quizzesWithAnalytics });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// [STUDENT] Fetch Quiz Data (STRIPPED OF ANSWERS)
-exports.getQuizForStudent = async (req, res) => {
-    try {
-        // Excludes the 'correctIndex' field so students cannot cheat
-        const quiz = await Quiz.findById(req.params.quizId).select('-questions.correctIndex');
-        if (!quiz) return res.status(404).json({ success: false, message: "Quiz not found" });
-        
-        res.status(200).json({ success: true, data: quiz });
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-// [STUDENT] Submit & Auto-Grade securely
-exports.submitQuiz = async (req, res) => {
-    try {
-        const { quizId } = req.params;
-        const { studentAnswers } = req.body; 
-        
-        // SECURE: Get ID from the verified token
-        const studentId = req.user._id || req.user.id; 
-
-        // 1. Fetch Master Quiz first to establish grading rules
-        const masterQuiz = await Quiz.findById(quizId);
-        if (!masterQuiz) return res.status(404).json({ success: false, message: "Quiz not found" });
-
-        if (!Array.isArray(studentAnswers)) {
-            return res.status(400).json({ success: false, message: "Invalid answers format." });
-        }
-
-        // 2. MULTI-ATTEMPT SECURITY GATE
-        const existingAttempts = await QuizAttempt.find({ studentId, quizId });
-        
-        // A. Block if they have hit the 3 attempt limit
-        if (existingAttempts.length >= 3) {
-            return res.status(403).json({ success: false, message: "Maximum attempts (3) reached for this exam." });
-        }
-
-        // B. Block if they have already passed it in a previous attempt
-        const passingScore = Math.ceil(masterQuiz.questions.length * 0.6); // 60% pass rate
-        const hasPassed = existingAttempts.some(attempt => attempt.score >= passingScore);
-        if (hasPassed) {
-            return res.status(403).json({ success: false, message: "You have already passed this exam. Retakes are locked." });
-        }
-
-        // 3. Auto-Grade the Exam
-        let calculatedScore = 0;
-        masterQuiz.questions.forEach((question, index) => {
-            if (studentAnswers[index] !== null && studentAnswers[index] !== undefined && studentAnswers[index] === question.correctIndex) {
-                calculatedScore++;
-            }
-        });
-
-        // 4. Log the student's attempt to the ledger
-        const attempt = await QuizAttempt.create({
-            studentId,
-            quizId,
-            studentAnswers,
-            score: calculatedScore,
-            totalQuestions: masterQuiz.questions.length
-        });
-
-        res.status(200).json({ 
-            success: true, 
-            score: calculatedScore, 
-            total: masterQuiz.questions.length,
-            attemptId: attempt._id
-        });
-
-    } catch (error) {
-        res.status(500).json({ success: false, message: error.message });
-    }
-};
-
-exports.getStudentQuizzes = async (req, res) => {
-    try {
-        const studentId = req.user._id || req.user.id;
-        
-        const Student = require('../models/student');
-        const student = await Student.findById(studentId);
-        if (!student) return res.status(404).json({ success: false, message: "Student not found" });
-
-        // Extract ALL courses the student is enrolled in (Checking both legacy and new array)
-        const enrolledCourses = student.enrollments.map(e => e.course);
-        if (student.course && !enrolledCourses.includes(student.course)) {
-            enrolledCourses.push(student.course);
-        }
-
-        // Find quizzes that target their courses OR are marked as "ALL"
-        const availableQuizzes = await Quiz.find({
-            $or: [
-                { targetCourse: { $in: enrolledCourses } },
-                { targetCourse: "ALL" }
-            ],
-            status: 'ACTIVE'
-        }).select('-questions.correctIndex'); 
-
-        // Check attempts and "Pass" status for each quiz
-        const quizzesWithAttempts = await Promise.all(availableQuizzes.map(async (quiz) => {
-            // Fetch all attempts by this student for this quiz
-            const attempts = await QuizAttempt.find({ studentId, quizId: quiz._id });
-            
-            // Define passing criteria (e.g., 60% of total questions)
-            const passingScore = Math.ceil(quiz.questions.length * 0.6);
-            
-            // Check if ANY of the attempts met the passing score
-            const hasPassed = attempts.some(attempt => attempt.score >= passingScore);
-
-            return {
-                ...quiz.toObject(),
-                attemptsUsed: attempts.length,
-                maxAttempts: 3,
-                hasPassed: hasPassed
-            };
-        }));
-
-        res.status(200).json({ success: true, data: quizzesWithAttempts });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -184,20 +69,16 @@ exports.deleteQuiz = async (req, res) => {
     try {
         const { id } = req.params;
         
-        // Find the quiz first so we can log its name
         const quizToDelete = await Quiz.findById(id);
         if (!quizToDelete) return res.status(404).json({ success: false, message: "Quiz not found" });
 
-        // Delete the quiz
         await Quiz.findByIdAndDelete(id);
 
-        // Dynamically format the role & username from the JWT for the Audit Log
         const rawRole = req.user?.role || "Unknown";
         const username = req.user?.username || "System";
         const formattedRole = rawRole.charAt(0).toUpperCase() + rawRole.slice(1);
         const adminIdentifier = `${formattedRole} (${username})`;
 
-        // Write to your AuditLog schema
         await AuditLog.create({
             action: "Quiz Terminated",
             performedBy: adminIdentifier, 
@@ -217,11 +98,9 @@ exports.toggleQuizStatus = async (req, res) => {
         const quiz = await Quiz.findById(id);
         if (!quiz) return res.status(404).json({ success: false, message: "Quiz not found" });
 
-        // Flip the status
         quiz.status = quiz.status === 'ACTIVE' ? 'LOCKED' : 'ACTIVE';
         await quiz.save();
 
-        // Audit Logging
         const rawRole = req.user?.role || "Unknown";
         const username = req.user?.username || "System";
         const formattedRole = rawRole.charAt(0).toUpperCase() + rawRole.slice(1);
@@ -243,41 +122,188 @@ exports.toggleQuizStatus = async (req, res) => {
     }
 };
 
+// ==========================================
+// STUDENT: QUIZ INTERACTION
+// ==========================================
+
+exports.getQuizForStudent = async (req, res) => {
+    try {
+        // Excludes the 'correctIndex' field so students cannot cheat
+        const quiz = await Quiz.findById(req.params.quizId).select('-questions.correctIndex').lean();
+        if (!quiz) return res.status(404).json({ success: false, message: "Quiz not found" });
+        
+        res.status(200).json({ success: true, data: quiz });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// [OPTIMIZED] O(1) Batched query for Student Dashboard
+exports.getStudentQuizzes = async (req, res) => {
+    try {
+        const studentId = req.user._id || req.user.id;
+        
+        const student = await Student.findById(studentId).lean();
+        if (!student) return res.status(404).json({ success: false, message: "Student not found" });
+
+        const enrolledCourses = student.enrollments ? student.enrollments.map(e => e.course) : [];
+        if (student.course && !enrolledCourses.includes(student.course)) {
+            enrolledCourses.push(student.course);
+        }
+
+        const availableQuizzes = await Quiz.find({
+            $or: [
+                { targetCourse: { $in: enrolledCourses } },
+                { targetCourse: "ALL" }
+            ],
+            status: 'ACTIVE'
+        }).select('-questions.correctIndex').lean();
+
+        const quizIds = availableQuizzes.map(q => q._id);
+
+        // Fetch all attempts for this student across all their quizzes in 1 query
+        const studentAttempts = await QuizAttempt.find({ 
+            studentId, 
+            quizId: { $in: quizIds } 
+        }).select('quizId score').lean();
+
+        const quizzesWithAttempts = availableQuizzes.map(quiz => {
+            const attemptsForThisQuiz = studentAttempts.filter(a => a.quizId.toString() === quiz._id.toString());
+            
+            const passingScore = Math.ceil((quiz.questions?.length || 0) * 0.6);
+            const hasPassed = attemptsForThisQuiz.some(attempt => attempt.score >= passingScore);
+
+            return {
+                ...quiz,
+                attemptsUsed: attemptsForThisQuiz.length,
+                maxAttempts: 3,
+                hasPassed: hasPassed
+            };
+        });
+
+        res.status(200).json({ success: true, data: quizzesWithAttempts });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// [OPTIMIZED] Read-only lean operations for fast mass-grading
+exports.submitQuiz = async (req, res) => {
+    try {
+        const { quizId } = req.params;
+        const { studentAnswers } = req.body; 
+        
+        const studentId = req.user._id || req.user.id; 
+
+        // Use .lean() to prevent memory bloat during mass submissions
+        const masterQuiz = await Quiz.findById(quizId).lean();
+        if (!masterQuiz) return res.status(404).json({ success: false, message: "Quiz not found" });
+
+        if (!Array.isArray(studentAnswers)) {
+            return res.status(400).json({ success: false, message: "Invalid answers format." });
+        }
+
+        // SECURITY GATE (.lean() keeps this fast)
+        const existingAttempts = await QuizAttempt.find({ studentId, quizId }).lean();
+        
+        if (existingAttempts.length >= 3) {
+            return res.status(403).json({ success: false, message: "Maximum attempts (3) reached for this exam." });
+        }
+
+        const passingScore = Math.ceil(masterQuiz.questions.length * 0.6);
+        const hasPassed = existingAttempts.some(attempt => attempt.score >= passingScore);
+        if (hasPassed) {
+            return res.status(403).json({ success: false, message: "You have already passed this exam. Retakes are locked." });
+        }
+
+        // Auto-Grade
+        let calculatedScore = 0;
+        masterQuiz.questions.forEach((question, index) => {
+            if (studentAnswers[index] !== null && studentAnswers[index] !== undefined && studentAnswers[index] === question.correctIndex) {
+                calculatedScore++;
+            }
+        });
+
+        const attempt = await QuizAttempt.create({
+            studentId,
+            quizId,
+            studentAnswers,
+            score: calculatedScore,
+            totalQuestions: masterQuiz.questions.length
+        });
+
+        res.status(200).json({ 
+            success: true, 
+            score: calculatedScore, 
+            total: masterQuiz.questions.length,
+            attemptId: attempt._id
+        });
+
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+// ==========================================
+// AI / LLM: PDF TO QUIZ GENERATOR
+// ==========================================
+
 exports.generateQuizFromPdf = async (req, res) => {
     try {
         if (!req.file) {
             return res.status(400).json({ success: false, message: "No PDF file provided." });
         }
 
-        console.log("[AI Quiz] Parsing PDF Document...");
-
-        const pdfData = await pdfParse(req.file.buffer);
+        console.log("[AI Quiz] Parsing PDF Document safely...");
+        
+        // SECURITY FIX: Limit parse to 2 pages to prevent CPU event-loop blocking
+        const pdfData = await pdfParse(req.file.buffer, { max: 2 });
         let extractedText = pdfData.text.replace(/\s+/g, ' ').trim();
 
-        // 1. Ultra-short topic hint (60 chars)
-        const topicHint = extractedText.substring(0, 60).replace(/[^a-zA-Z0-9 ]/g, " ").trim();
+        const contextText = extractedText.substring(0, 3000);
 
-        console.log(`[AI Quiz] Querying Tavily for topic: ${topicHint}...`);
+        console.log("[AI Quiz] Querying LLM for precise JSON Generation...");
 
-        // 2. SHORTENED PROMPT
-        const searchQuery = `Create 3 short MCQs on: ${topicHint}. Output ONLY valid JSON: {"questions":[{"question":"Q","options":["A","B","C","D"],"correctIndex":0}]}`;
+        // Use OpenRouter for strict JSON structuring instead of raw web-search
+        const response = await axios.post(
+            'https://openrouter.ai/api/v1/chat/completions',
+            {
+                model: "openrouter/free", 
+                messages: [
+                    { 
+                        role: "system", 
+                        content: `You are an expert curriculum designer. Generate 3 multiple choice questions based on the provided text.
+                        You MUST output ONLY a valid JSON object. Do not wrap it in markdown blockquotes or add conversational text.
+                        The JSON structure must exactly match this format:
+                        {
+                            "questions": [
+                                {
+                                    "question": "Question text?",
+                                    "options": ["Option A", "Option B", "Option C", "Option D"],
+                                    "correctIndex": 0,
+                                    "explanation": "Brief explanation of the answer."
+                                }
+                            ]
+                        }`
+                    },
+                    { role: "user", content: `Here is the reference text:\n\n${contextText}` }
+                ],
+                temperature: 0.2
+            },
+            {
+                headers: {
+                    "Authorization": `Bearer ${process.env.OPENROUTER_API_KEY}`,
+                    "Content-Type": "application/json"
+                }
+            }
+        );
 
-        // 3. Prompt Tavily
-        const response = await axios.post('https://api.tavily.com/search', {
-            api_key: process.env.TAVILY_API_KEY,
-            query: searchQuery,
-            search_depth: "basic",
-            include_answer: true,
-            max_results: 1
-        });
-
-        let aiAnswer = response.data.answer;
+        let aiAnswer = response.data.choices?.[0]?.message?.content || "";
 
         if (!aiAnswer) {
-            throw new Error("Tavily failed to generate an answer.");
+            throw new Error("LLM failed to generate a response.");
         }
 
-        // 4. AGGRESSIVE CLEANING
         let cleanJson = aiAnswer.replace(/```json/gi, '').replace(/```/g, '').trim();
         
         const startIndex = cleanJson.indexOf('{');
@@ -288,35 +314,24 @@ exports.generateQuizFromPdf = async (req, res) => {
         }
         
         cleanJson = cleanJson.substring(startIndex, endIndex + 1);
-        cleanJson = cleanJson.replace(/[\n\r\t]+/g, ' '); 
-        cleanJson = cleanJson.replace(/}\s*{/g, '},{'); 
-        cleanJson = cleanJson.replace(/,\s*([\]}])/g, '$1'); 
 
-        // 5. SMART PARSING & AUTO-HEALER
         let parsedData;
         try {
-            // First, try to parse the perfectly fine JSON
             parsedData = JSON.parse(cleanJson);
         } catch (parseError) {
-            // If it crashes, THEN we trigger the auto-healer
-            console.log("[AI Quiz] JSON Parse failed. Engaging Auto-Healer...");
-            try {
-                const lastCompleteObjectEnd = cleanJson.lastIndexOf('}');
-                let healedJson = cleanJson.substring(0, lastCompleteObjectEnd + 1) + ']}';
-                parsedData = JSON.parse(healedJson);
-                console.log("[AI Quiz] Auto-Healer successfully recovered the data.");
-            } catch (healError) {
-                console.error("[AI Quiz] Auto-Healer Failed. Cleaned String:", cleanJson);
-                throw new Error("The AI returned badly formatted text.");
-            }
+            console.error("[AI Quiz] JSON Parse failed on:", cleanJson);
+            throw new Error("The AI returned badly formatted JSON data.");
         }
 
-        // 6. Inject the empty 'explanation' field back in so your React frontend doesn't break
+        if (!parsedData.questions || !Array.isArray(parsedData.questions)) {
+            throw new Error("Missing questions array in AI response.");
+        }
+
         const formattedQuestions = parsedData.questions.map(q => ({
-            question: q.question,
-            options: q.options,
-            correctIndex: q.correctIndex,
-            explanation: q.explanation || "" 
+            question: q.question || "Generated Question",
+            options: q.options || ["A", "B", "C", "D"],
+            correctIndex: typeof q.correctIndex === 'number' ? q.correctIndex : 0,
+            explanation: q.explanation || "No explanation provided." 
         }));
 
         return res.status(200).json({ 
@@ -325,7 +340,7 @@ exports.generateQuizFromPdf = async (req, res) => {
         });
 
     } catch (error) {
-        console.error("Tavily API Error:", error.response?.data || error.message);
+        console.error("AI Quiz Generator Error:", error.message);
         return res.status(500).json({ 
             success: false, 
             message: "The AI request failed to format properly. Please click 'Generate' again!" 

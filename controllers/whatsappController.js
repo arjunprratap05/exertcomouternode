@@ -1,9 +1,10 @@
 // controllers/whatsappController.js
 const axios = require('axios');
+const crypto = require('crypto');
 const Student = require('../models/student');
 const Message = require('../models/Message');
-const { processAiResponse } = require('../services/aiService');
 const Pusher = require('pusher');
+const { publishWhatsAppIncomingJob } = require('../services/queueService');
 
 // Initialize Pusher
 const pusher = new Pusher({
@@ -15,86 +16,70 @@ const pusher = new Pusher({
 });
 
 exports.verifyWebhook = (req, res) => {
-    if (req.query['hub.mode'] && req.query['hub.verify_token'] === process.env.META_VERIFY_TOKEN) {
-        return res.status(200).send(req.query['hub.challenge']);
+    const mode = req.query['hub.mode'];
+    const token = req.query['hub.verify_token'];
+    const challenge = req.query['hub.challenge'];
+
+    if (mode === 'subscribe' && token === process.env.META_VERIFY_TOKEN) {
+        return res.status(200).send(challenge);
     }
     res.sendStatus(403);
 };
 
 exports.handleIncomingMessage = async (req, res) => {
-    res.sendStatus(200); // Acknowledge Meta immediately to prevent retry loops
+    try {
+        const body = req.body;
+        const signature = req.headers['x-hub-signature-256'];
 
-    const value = req.body.entry?.[0]?.changes?.[0]?.value;
-    if (!value?.messages) return;
-
-    let rawPhone = value.messages[0].from; 
-    
-    // Normalize Indian Phone Numbers
-    let studentPhone = rawPhone;
-    if (rawPhone.startsWith('91') && rawPhone.length === 12) {
-        studentPhone = rawPhone.substring(2); 
-    }
-    
-    const messageText = value.messages[0].text?.body;
-    if (!messageText) return;
-
-    // 1. Find or Create the student 
-    let student = await Student.findOne({ phone: studentPhone });
-    
-    if (!student) {
-        student = await Student.create({ 
-            name: "New WhatsApp Lead",
-            phone: studentPhone, 
-            email: `${studentPhone}@whatsapp.temp`,
-            aadhaarNo: `TEMP_${studentPhone}_${Date.now()}`,
-            isAiControlled: true,
-            leadStatus: 'Cold Lead',
-            leadSource: 'WhatsApp'
-        });
-    } else if (student.leadSource !== 'WhatsApp') {
-        await Student.updateOne(
-            { _id: student._id }, 
-            { leadSource: 'WhatsApp' }
-        );
-    }
-
-    // --- PROGRESSIVE PROFILING (Organic Name Capture) ---
-    // If the student's name is still the default temporary label, check if they are introducing themselves
-    if (student.name === "New WhatsApp Lead" || student.name.startsWith("WhatsApp Lead")) {
-        const nameMatch = messageText.match(/(?:my name is|i am|this is|i'm|myself)\s+([a-zA-Z\s]{2,30})/i);
-        if (nameMatch && nameMatch[1]) {
-            const extractedName = nameMatch[1].trim();
-            student.name = extractedName;
-            await student.save();
+        // 1. SECURITY: Verify Payload Origin to prevent spam and AI budget drain
+        if (!signature) {
+            console.warn("Unauthorized WhatsApp Webhook: Missing Signature");
+            return res.sendStatus(401);
         }
-    }
 
-    // 2. Save message to history
-    const newMessage = await Message.create({ 
-        phoneNumber: studentPhone,
-        sender: 'student', 
-        text: messageText,
-        timestamp: new Date()
-    });
+        const expectedSignature = 'sha256=' + crypto
+            .createHmac('sha256', process.env.META_APP_SECRET) 
+            .update(JSON.stringify(body))
+            .digest('hex');
 
-    // 3. PUSHER REAL-TIME EMIT (Pushes to the React Dashboard instantly)
-    pusher.trigger("eca-chat-channel", "live_whatsapp_message", newMessage);
+        if (signature !== expectedSignature) {
+            console.warn("Unauthorized WhatsApp Webhook: Signature Mismatch");
+            return res.sendStatus(401);
+        }
 
-    // 4. Intelligent Routing
-    const currentHour = new Date().getHours();
-    const isBusinessHours = currentHour >= 9 && currentHour < 18; 
+        // 2. Acknowledge Meta immediately ONLY AFTER security check passes
+        res.status(200).send('EVENT_RECEIVED');
 
-    if (isBusinessHours) {
-        console.log(`Human intervention required for: ${studentPhone}`);
-    } else if (student.isAiControlled) {
-        await processAiResponse(studentPhone, messageText);
+        const value = body.entry?.[0]?.changes?.[0]?.value;
+        if (!value?.messages) return;
+
+        let rawPhone = value.messages[0].from; 
+        
+        // Normalize Indian Phone Numbers
+        let studentPhone = rawPhone;
+        if (rawPhone.startsWith('91') && rawPhone.length === 12) {
+            studentPhone = rawPhone.substring(2); 
+        }
+        
+        const messageText = value.messages[0].text?.body;
+        if (!messageText) return;
+
+        // 3. Offload processing to Upstash Redis background queue (Fire-and-forget)
+        publishWhatsAppIncomingJob({
+            studentPhone,
+            messageText
+        }).catch(err => console.error("WhatsApp Queue Push Error:", err.message));
+
+    } catch (err) {
+        console.error("WhatsApp Webhook Intake Error:", err.message);
+        if (!res.headersSent) res.sendStatus(500);
     }
 };
 
-// --- DIRECT WHATSAPP CHATS (Excludes Website Inquiries/Registrations) ---
+// --- DIRECT WHATSAPP CHATS ---
 exports.getDirectWhatsAppChats = async (req, res) => {
     try {
-        // Aggregate unique phone numbers from the Message collection directly
+        // 1. Aggregate unique phone numbers
         const activeThreads = await Message.aggregate([
             { $sort: { timestamp: -1 } },
             {
@@ -108,9 +93,17 @@ exports.getDirectWhatsAppChats = async (req, res) => {
             { $sort: { lastTimestamp: -1 } }
         ]);
 
-        // Enrich threads with student profiles if they exist
-        const enrichedThreads = await Promise.all(activeThreads.map(async (thread) => {
-            const student = await Student.findOne({ phone: thread._id });
+        // 2. [OPTIMIZED] Eliminate N+1 Bug with a single batched query
+        const phoneNumbers = activeThreads.map(thread => thread._id);
+        const students = await Student.find({ phone: { $in: phoneNumbers } }).select('name phone leadStatus isAiControlled').lean();
+
+        // 3. [OPTIMIZED] O(1) Hash Map for instant relational mapping
+        const studentMap = new Map();
+        students.forEach(student => studentMap.set(student.phone, student));
+
+        // 4. Enrich threads instantly without querying the DB inside the loop
+        const enrichedThreads = activeThreads.map((thread) => {
+            const student = studentMap.get(thread._id);
             return {
                 phone: thread._id,
                 name: student ? student.name : `WhatsApp Lead (${thread._id})`,
@@ -119,7 +112,7 @@ exports.getDirectWhatsAppChats = async (req, res) => {
                 lastMessage: thread.lastMessage,
                 lastTimestamp: thread.lastTimestamp
             };
-        }));
+        });
 
         res.json({ success: true, chats: enrichedThreads });
     } catch (err) {
@@ -132,7 +125,8 @@ exports.getDirectWhatsAppChats = async (req, res) => {
 
 exports.getMessages = async (req, res) => {
     try {
-        const messages = await Message.find({ phoneNumber: req.params.phone }).sort({ timestamp: 1 });
+        // [OPTIMIZED] Added .lean() to prevent memory bloat on heavy chat threads
+        const messages = await Message.find({ phoneNumber: req.params.phone }).sort({ timestamp: 1 }).lean();
         res.json({ success: true, messages });
     } catch (err) {
         console.error("Error fetching messages:", err);
@@ -171,7 +165,8 @@ exports.sendManualMessage = async (req, res) => {
             timestamp: new Date()
         });
 
-        const student = await Student.findOne({ phone: phone });
+        // [OPTIMIZED] Added .lean() for fast retrieval
+        const student = await Student.findOne({ phone: phone }).lean();
 
         // 3. PUSHER REAL-TIME EMIT
         pusher.trigger("eca-chat-channel", "live_whatsapp_message", {
@@ -200,7 +195,7 @@ exports.toggleAi = async (req, res) => {
             req.params.id, 
             { isAiControlled: isAiControlled },
             { new: true }
-        );
+        ).lean();
         res.json({ success: true, student });
     } catch (err) {
         console.error("Error toggling AI:", err);

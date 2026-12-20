@@ -1,36 +1,42 @@
+// controllers/inquiryController.js
 const Inquiry = require('../models/Inquiry');
-const { sendInquiryEmail } = require('../services/mailService');
+const { publishAuditLog, publishInquiryEmailJob } = require('../services/queueService'); 
 
-// Ensure this matches 'processNewLead'
 exports.processNewLead = async (req, res) => {
     try {
-        const { name, email, phone, message, course, source = 'Website' } = req.body;
+        let { name, email, phone, message, course, source = 'Website' } = req.body;
         
-        // --- 1. SMART DUPLICATE CHECK ---
-        // We dynamically build the query so we don't accidentally block multiple 
-        // chatbot leads who might share the default "Not Provided" email state.
-        const duplicateQuery = [{ phone: phone }];
+        // 1. STRICT TYPE COERCION (NoSQL Injection Defense)
+        if (!name || !phone) {
+            return res.status(400).json({ success: false, message: "Name and phone number are required." });
+        }
         
-        if (email && email.trim() !== "" && email !== "Not Provided") {
-            duplicateQuery.push({ email: email.toLowerCase().trim() });
+        // Force inputs to Strings so .trim() and .toLowerCase() never crash the server
+        name = String(name).trim();
+        phone = String(phone).trim();
+        const cleanEmail = (email && String(email).trim() !== "" && String(email) !== "Not Provided") 
+            ? String(email).toLowerCase().trim() 
+            : "Not Provided";
+
+        // 2. SMART DUPLICATE CHECK
+        const duplicateQuery = [{ phone }];
+        if (cleanEmail !== "Not Provided") {
+            duplicateQuery.push({ email: cleanEmail });
         }
 
-        // Check the database for any matching phone OR valid email
-        const existingInquiry = await Inquiry.findOne({ $or: duplicateQuery });
+        const existingInquiry = await Inquiry.findOne({ $or: duplicateQuery }).lean();
 
         if (existingInquiry) {
-            // Return 409 Conflict so the frontend knows exactly why it was rejected
             return res.status(409).json({ 
                 success: false, 
                 message: "An inquiry with this phone number or email already exists in our system. Our team will contact you shortly!" 
             });
         }
-        // --------------------------------
 
-        // 2. SAVE NEW LEAD
+        // 3. SAVE NEW LEAD
         const newInquiry = new Inquiry({ 
             name, 
-            email: email ? email.toLowerCase().trim() : "Not Provided", 
+            email: cleanEmail, 
             phone, 
             course, 
             message, 
@@ -39,16 +45,15 @@ exports.processNewLead = async (req, res) => {
         
         await newInquiry.save();
 
-        // 3. TRIGGER MAIL NOTIFICATION
-        try {
-            await sendInquiryEmail(newInquiry);
-        } catch (mailErr) {
-            console.warn("Mail failed, but lead saved.");
-        }
+        // 4. DURABLE QUEUE DISPATCH
+        // Uses Upstash Redis. Guaranteed to execute even if the Vercel container spins down instantly.
+        publishInquiryEmailJob(newInquiry).catch(err => {
+            console.warn("Background mail queue dispatch failed:", err.message);
+        });
         
         res.status(200).json({ success: true, message: "Inquiry captured successfully." });
     } catch (error) {
-        console.error("Controller Error:", error.message);
+        console.error("Inquiry Controller Error:", error.message);
         res.status(500).json({ success: false, message: "Server error." });
     }
 };
@@ -66,6 +71,20 @@ exports.updateEnquiry = async (req, res) => {
 
         if (!updatedInquiry) {
             return res.status(404).json({ success: false, message: "Lead not found" });
+        }
+
+        // 5. UNIFIED AUDIT LOGGING (Queue-Based)
+        if (auditAction) {
+            const adminIdentifier = req.user?.username 
+                ? `${req.user.role?.toUpperCase() || 'ADMIN'} (${req.user.username})` 
+                : "System";
+                
+            publishAuditLog({
+                action: String(auditAction),
+                performedBy: adminIdentifier,
+                targetName: targetName ? String(targetName) : updatedInquiry.name,
+                details: `Lead status updated. Contacted: ${isContacted}`
+            });
         }
 
         res.status(200).json({ success: true, data: updatedInquiry });

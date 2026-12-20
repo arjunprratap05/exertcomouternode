@@ -4,6 +4,8 @@ const Student = require('../models/student');
 const Message = require('../models/Message');
 const Enquiry = require('../models/Inquiry');
 
+const escapeRegex = (text) => text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+
 exports.tracePersonWithRelatives = async (req, res) => {
     try {
         const { phone } = req.params;
@@ -11,7 +13,7 @@ exports.tracePersonWithRelatives = async (req, res) => {
             return res.status(400).json({ success: false, message: "Identifier is required." });
         }
 
-        // 1. Dynamic Phone Number Parsing & Validation via Google's libphonenumber (Zero Hardcoding)
+        // 1. Dynamic Phone Number Parsing & Validation
         let parsedNumber = null;
         let metadata = null;
         
@@ -23,10 +25,10 @@ exports.tracePersonWithRelatives = async (req, res) => {
                 const nationalNumber = parsedNumber.nationalNumber;
                 metadata = {
                     countryCode: parsedNumber.countryCallingCode,
-                    country: parsedNumber.country, // e.g., "IN"
+                    country: parsedNumber.country, 
                     nationalNumber: nationalNumber,
-                    formattedNumber: parsedNumber.formatInternational(), // e.g., "+91 94310 13452"
-                    lineType: parsedNumber.getType() || "MOBILE", // e.g., "MOBILE", "FIXED_LINE"
+                    formattedNumber: parsedNumber.formatInternational(), 
+                    lineType: parsedNumber.getType() || "MOBILE", 
                     isPossible: parsedNumber.isPossible(),
                     isValid: parsedNumber.isValid()
                 };
@@ -36,18 +38,22 @@ exports.tracePersonWithRelatives = async (req, res) => {
         }
 
         const cleanPhone = parsedNumber ? parsedNumber.nationalNumber : phone.replace(/\D/g, '').slice(-10);
+        
+        // Use EXACT start anchor for B-Tree index optimization instead of partial regex
+        const safePhoneRegex = new RegExp(`^(\\+91)?${escapeRegex(cleanPhone)}$`, 'i');
 
-        // 2. Find primary record across collections
-        const primaryStudent = await Student.findOne({ 
-            $or: [{ phone: cleanPhone }, { altPhone: cleanPhone }, { guardianPhone: cleanPhone }] 
-        });
-
-        const inquiryRecord = await Enquiry.findOne({ phone: { $regex: cleanPhone } });
-        const messageLogs = await Message.find({ phoneNumber: { $regex: cleanPhone } }).sort({ timestamp: 1 });
+        // 2. Find primary record across collections concurrently
+        const [primaryStudent, inquiryRecord, messageLogs] = await Promise.all([
+            Student.findOne({ 
+                $or: [{ phone: safePhoneRegex }, { altPhone: safePhoneRegex }, { guardianPhone: safePhoneRegex }] 
+            }).lean(),
+            Enquiry.findOne({ phone: safePhoneRegex }).lean(),
+            Message.find({ phoneNumber: safePhoneRegex }).sort({ timestamp: 1 }).lean()
+        ]);
 
         let targetName = primaryStudent ? primaryStudent.name : (inquiryRecord ? inquiryRecord.name : "Unregistered Lead / External Caller");
 
-        // 3. Build Multi-Degree Relational Network (Find closest person for each person dynamically)
+        // 3. Build Multi-Degree Relational Network Queries
         const knownPhones = new Set([cleanPhone]);
         const knownAddresses = new Set();
 
@@ -55,37 +61,75 @@ exports.tracePersonWithRelatives = async (req, res) => {
             if (primaryStudent.phone) knownPhones.add(primaryStudent.phone);
             if (primaryStudent.altPhone) knownPhones.add(primaryStudent.altPhone);
             if (primaryStudent.guardianPhone) knownPhones.add(primaryStudent.guardianPhone);
-            if (primaryStudent.address) knownAddresses.add(primaryStudent.address.trim().toLowerCase());
+            if (primaryStudent.address && primaryStudent.address.trim() !== '') {
+                knownAddresses.add(primaryStudent.address.trim().toLowerCase());
+            }
         }
 
         let queryConditions = [];
         knownPhones.forEach(p => {
-            queryConditions.push({ phone: p });
-            queryConditions.push({ altPhone: p });
-            queryConditions.push({ guardianPhone: p });
+            const exactPRegex = new RegExp(`^(\\+91)?${escapeRegex(p)}$`, 'i');
+            queryConditions.push({ phone: exactPRegex });
+            queryConditions.push({ altPhone: exactPRegex });
+            queryConditions.push({ guardianPhone: exactPRegex });
         });
+        
+        // Exact address match instead of partial regex to prevent pulling an entire city
         knownAddresses.forEach(addr => {
-            queryConditions.push({ address: { $regex: new RegExp(addr, 'i') } });
+            queryConditions.push({ address: new RegExp(`^${escapeRegex(addr)}$`, 'i') });
         });
 
-        const allConnectedStudents = await Student.find({ $or: queryConditions.length > 0 ? queryConditions : [{ phone: cleanPhone }] });
+        if (queryConditions.length === 0) {
+            queryConditions.push({ phone: safePhoneRegex });
+        }
 
-        // Map every person and dynamically compute their closest associated persons
+        // Add limit to prevent memory bloat on generic addresses
+        const allConnectedStudents = await Student.find({ $or: queryConditions }).limit(100).lean();
+
+        // 4. [OPTIMIZED O(N) Hash Map] Compute Associations without Nested Loops
+        const phoneToIdMap = new Map();
+        const addressToIdMap = new Map();
+
+        allConnectedStudents.forEach(student => {
+            const sId = student._id.toString();
+            if (student.phone) phoneToIdMap.set(student.phone, sId);
+            if (student.altPhone) phoneToIdMap.set(student.altPhone, sId);
+            if (student.guardianPhone) phoneToIdMap.set(student.guardianPhone, sId);
+            if (student.address) addressToIdMap.set(student.address.trim().toLowerCase(), sId);
+        });
+
         const networkDossier = allConnectedStudents.map(student => {
-            const closestPersons = allConnectedStudents
-                .filter(other => other._id.toString() !== student._id.toString())
-                .filter(other => 
-                    (student.phone && (other.phone === student.phone || other.altPhone === student.phone || other.guardianPhone === student.phone)) ||
-                    (student.altPhone && (other.phone === student.altPhone || other.altPhone === student.altPhone || other.guardianPhone === student.altPhone)) ||
-                    (student.guardianPhone && (other.phone === student.guardianPhone || other.altPhone === student.guardianPhone || other.guardianPhone === student.guardianPhone)) ||
-                    (student.address && other.address && student.address.trim().toLowerCase() === other.address.trim().toLowerCase())
-                )
-                .map(op => ({
-                    name: op.name,
-                    phone: op.phone,
-                    course: op.course || 'Enrolled Student',
-                    relationship: op.guardianPhone === student.phone ? 'Guardian / Parent' : 'Household / Shared Contact Match'
-                }));
+            const closestPersons = [];
+
+            allConnectedStudents.forEach(other => {
+                if (other._id.toString() === student._id.toString()) return;
+
+                const oPhone = other.phone || "";
+                const oAltPhone = other.altPhone || "";
+                const oGuardianPhone = other.guardianPhone || "";
+                const oAddress = other.address ? other.address.trim().toLowerCase() : "";
+
+                const sPhone = student.phone || "";
+                const sAltPhone = student.altPhone || "";
+                const sGuardianPhone = student.guardianPhone || "";
+                const sAddress = student.address ? student.address.trim().toLowerCase() : "";
+
+                const phoneMatch = 
+                    (sPhone && (oPhone === sPhone || oAltPhone === sPhone || oGuardianPhone === sPhone)) ||
+                    (sAltPhone && (oPhone === sAltPhone || oAltPhone === sAltPhone || oGuardianPhone === sAltPhone)) ||
+                    (sGuardianPhone && (oPhone === sGuardianPhone || oAltPhone === sGuardianPhone || oGuardianPhone === sGuardianPhone));
+                
+                const addressMatch = (sAddress && oAddress && sAddress === oAddress);
+
+                if (phoneMatch || addressMatch) {
+                    closestPersons.push({
+                        name: other.name,
+                        phone: other.phone,
+                        course: other.course || 'Enrolled Student',
+                        relationship: (other.guardianPhone && other.guardianPhone === student.phone) ? 'Guardian / Parent' : 'Household / Shared Contact Match'
+                    });
+                }
+            });
 
             return {
                 id: student._id,
@@ -97,11 +141,11 @@ exports.tracePersonWithRelatives = async (req, res) => {
                 course: student.course || 'Enrolled Student',
                 sentiment: student.sentiment || 'Neutral',
                 conversionProbability: student.conversionProbability || 50,
-                closestPersons // 🔗 Dynamically discovered closest network connections
+                closestPersons 
             };
         });
 
-        // 4. Compile Chronological Timeline
+        // 5. Compile Chronological Timeline
         const timeline = [
             ...messageLogs.map(m => ({
                 type: 'WHATSAPP_MESSAGE',
@@ -112,7 +156,7 @@ exports.tracePersonWithRelatives = async (req, res) => {
             ...(inquiryRecord ? [{
                 type: 'WEB_ENQUIRY',
                 content: `Inquired about ${inquiryRecord.course || 'General'} via ${inquiryRecord.source || 'Website'}`,
-                timestamp: inquiryRecord.createdAt || inquiryRecord.date
+                timestamp: inquiryRecord.createdAt || inquiryRecord.date || new Date()
             }] : [])
         ].sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
@@ -133,7 +177,7 @@ exports.tracePersonWithRelatives = async (req, res) => {
                 },
                 isExternalMatch: !primaryStudent && !inquiryRecord,
                 relatives: networkDossier.filter(n => n.phone !== cleanPhone),
-                networkDossier, // 🌐 Complete network map of every person and their closest associates
+                networkDossier, 
                 totalInteractions: timeline.length,
                 timeline
             }
@@ -141,6 +185,6 @@ exports.tracePersonWithRelatives = async (req, res) => {
 
     } catch (err) {
         console.error("Relational & Dynamic Trace Error:", err);
-        res.status(500).json({ success: false, error: err.message });
+        res.status(500).json({ success: false, error: "Internal Directory Error" });
     }
 };

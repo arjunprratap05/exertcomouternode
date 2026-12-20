@@ -5,14 +5,14 @@ const Enquiry = require('../models/Inquiry');
 const Coupon = require('../models/Coupon');
 const Batch = require('../models/Batch');
 
-// Helper to decode Indian phone number metadata (State/Circle & Carrier type)
+const escapeRegex = (text) => text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+
 const parsePhoneMetadata = (phone) => {
     const clean = phone.replace(/\D/g, '');
     if (clean.length < 10) return null;
     const num = clean.slice(-10);
     const prefix = num.slice(0, 4);
 
-    // Basic Indian telecom circle mapping based on starting digits
     let region = "India (National)";
     if (prefix.startsWith('9431') || prefix.startsWith('620') || prefix.startsWith('700')) region = "Bihar / Jharkhand";
     else if (prefix.startsWith('9810') || prefix.startsWith('9910') || prefix.startsWith('8800')) region = "Delhi NCR";
@@ -37,29 +37,55 @@ exports.globalSearch = async (req, res) => {
             return res.json({ success: true, results: { students: [], enquiries: [], messages: [], coupons: [], batches: [], extractedProfile: null } });
         }
 
-        const searchRegex = new RegExp(q, 'i');
-
-        // 1. Run internal MongoDB searches concurrently
-        const [students, enquiries, messages, coupons, batches] = await Promise.all([
-            Student.find({ $or: [{ name: searchRegex }, { phone: searchRegex }, { email: searchRegex }] }).limit(3),
-            Enquiry.find({ $or: [{ name: searchRegex }, { phone: searchRegex }, { course: searchRegex }] }).limit(3),
-            Message.find({ phoneNumber: searchRegex }).sort({ timestamp: -1 }).limit(5),
-            Coupon.find({ $or: [{ code: searchRegex }, { description: searchRegex }] }).limit(3),
-            Batch.find({ $or: [{ batchCode: searchRegex }, { courseName: searchRegex }, { instructor: searchRegex }] }).limit(3)
-        ]);
-
-        // 2. Extract live profile intelligence if query resembles a phone number or name
-        let extractedProfile = null;
+        const safeQuery = escapeRegex(q.trim());
         const isPhoneQuery = /\d{5,}/.test(q);
+
+        let promises = [];
+
+        // 1. DUAL QUERY STRATEGY: Text Search vs. Indexed Prefix Regex
+        if (isPhoneQuery) {
+            // Standard indexes CAN process Regex rapidly IF they anchor at the start (^)
+            const searchRegex = new RegExp('^(\\+91)?' + safeQuery);
+            promises = [
+                Student.find({ phone: searchRegex }).limit(3).lean(),
+                Enquiry.find({ phone: searchRegex }).limit(3).lean(),
+                Message.find({ phoneNumber: searchRegex }).sort({ timestamp: -1 }).limit(5).lean(),
+                // Skip Coupons and Batches for phone number queries to save DB connections
+                Promise.resolve([]), 
+                Promise.resolve([])
+            ];
+        } else {
+            // Non-phone queries: Use High-Performance $text inverted indexes
+            // Requires: Schema.index({ name: 'text', email: 'text' })
+            promises = [
+                Student.find({ $text: { $search: q.trim() } }).limit(3).lean(),
+                Enquiry.find({ $text: { $search: q.trim() } }).limit(3).lean(),
+                // Text search doesn't usually apply to WhatsApp Messages
+                Promise.resolve([]),
+                Coupon.find({ $text: { $search: q.trim() } }).limit(3).lean(),
+                Batch.find({ $text: { $search: q.trim() } }).limit(3).lean()
+            ];
+        }
+
+        const [students, enquiries, messages, coupons, batches] = await Promise.all(promises);
+
+        // 3. Extract live profile intelligence for phone queries
+        let extractedProfile = null;
 
         if (isPhoneQuery) {
             const phoneNum = q.replace(/\D/g, '').slice(-10);
             const metadata = parsePhoneMetadata(phoneNum);
             
-            // Gather message history count & last active for this phone
-            const msgHistory = await Message.find({ phoneNumber: phoneNum }).sort({ timestamp: -1 });
-            const linkedStudent = await Student.findOne({ phone: phoneNum });
-            const linkedEnquiry = await Enquiry.findOne({ phone: phoneNum });
+            // Look into our already-fetched arrays first
+            const linkedStudent = students.find(s => s.phone && s.phone.includes(phoneNum));
+            const linkedEnquiry = enquiries.find(e => e.phone && e.phone.includes(phoneNum));
+                
+            const exactPhoneRegex = new RegExp(`(?:\\+91)?${phoneNum}$`);
+            let msgHistory = messages;
+            
+            if (!msgHistory || msgHistory.length === 0) {
+                 msgHistory = await Message.find({ phoneNumber: exactPhoneRegex }).sort({ timestamp: -1 }).lean();
+            }
 
             extractedProfile = {
                 identifier: phoneNum,
@@ -75,14 +101,7 @@ exports.globalSearch = async (req, res) => {
 
         res.json({
             success: true,
-            results: {
-                students,
-                enquiries,
-                messages,
-                coupons,
-                batches,
-                extractedProfile
-            }
+            results: { students, enquiries, messages, coupons, batches, extractedProfile }
         });
 
     } catch (err) {

@@ -1,39 +1,68 @@
+// controllers/lmsController.js
 const mongoose = require('mongoose');
 const Lecture = require('../models/Lecture');
 const Material = require('../models/Material');
 const Batch = require('../models/Batch');
-const courseData = require('../data/course'); 
-const Student = require('../models/student');
-const { PDFDocument, rgb, degrees, StandardFonts } = require('pdf-lib');
+const { PDFDocument, degrees, StandardFonts } = require('pdf-lib');
 const axios = require('axios');
-const techCoursesData = courseData.techCoursesData || [];
-const universityPrograms = courseData.universityPrograms || [];
-const allConfiguredCourses = [...techCoursesData, ...universityPrograms];
-const { GoogleGenAI } = require('@google/genai');
+
+// Helper to escape regex characters safely
+const escapeRegex = (text) => text.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
 
 // --- 1. ADD LECTURE ---
 exports.addLecture = async (req, res) => {
     try {
         const newLecture = new Lecture(req.body);
         await newLecture.save();
-        const populatedLecture = await Lecture.findById(newLecture._id).populate('batchId', 'batchCode');
+        const populatedLecture = await Lecture.findById(newLecture._id).populate('batchId', 'batchCode').lean();
         res.status(201).json({ success: true, message: "Lecture live", data: populatedLecture });
     } catch (err) { 
         res.status(400).json({ success: false, message: err.message }); 
     }
 };
 
-// --- 2. ADD MATERIAL ---
+// --- 2. ADD MATERIAL (OPTIMIZED: WATERMARK ON UPLOAD) ---
+// By moving the heavy CPU operation to the upload phase, we prevent the server from 
+// freezing when multiple students try to download the PDF simultaneously.
 exports.addMaterial = async (req, res) => {
     try {
         if (!req.file) return res.status(400).json({ success: false, message: "PDF file missing" });
+        
+        let finalBuffer = req.file.buffer;
+
+        // Apply Watermark ONCE during upload if it's a PDF
+        if (req.file.mimetype === 'application/pdf') {
+            try {
+                const pdfDoc = await PDFDocument.load(req.file.buffer);
+                const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+                
+                pdfDoc.getPages().forEach(page => {
+                    const { width, height } = page.getSize();
+                    page.drawText('EXPERT COMPUTER ACADEMY', {
+                        x: width * 0.1,
+                        y: height * 0.2,
+                        size: width / 15,
+                        font: font,
+                        opacity: 0.2,
+                        rotate: degrees(30)
+                    });
+                });
+
+                const pdfBytes = await pdfDoc.save();
+                finalBuffer = Buffer.from(pdfBytes);
+            } catch (pdfErr) {
+                console.error("PDF Watermark Failed during upload, saving original:", pdfErr);
+            }
+        }
+
         const material = new Material({
             title: req.body.title,
             course: req.body.course.toLowerCase().trim(),
-            file: { data: req.file.buffer, contentType: req.file.mimetype, fileName: req.file.originalname }
+            file: { data: finalBuffer, contentType: req.file.mimetype, fileName: req.file.originalname }
         });
+
         await material.save();
-        res.status(201).json({ success: true, message: "Material pushed to Course Vault" });
+        res.status(201).json({ success: true, message: "Material watermarked and pushed to Course Vault" });
     } catch (err) { 
         res.status(400).json({ success: false, message: err.message }); 
     }
@@ -42,7 +71,8 @@ exports.addMaterial = async (req, res) => {
 // --- 3. GET ALL MATERIALS ---
 exports.getAllMaterials = async (req, res) => {
     try {
-        const materials = await Material.find().select('-file.data').sort({ createdAt: -1 });
+        // [OPTIMIZED] Added .lean()
+        const materials = await Material.find().select('-file.data').sort({ createdAt: -1 }).lean();
         res.json({ success: true, materials });
     } catch (err) {
         res.status(500).json({ success: false, message: "Internal Error" });
@@ -58,7 +88,7 @@ exports.syncMultiBatchLMS = async (req, res) => {
         const validBatchObjectIds = batchIds.filter(id => id && mongoose.Types.ObjectId.isValid(id)).map(id => new mongoose.Types.ObjectId(id));
         if (validBatchObjectIds.length === 0) return res.json({ success: true, data: { lectures: [], materials: [] } });
 
-        const activeBatches = await Batch.find({ _id: { $in: validBatchObjectIds } });
+        const activeBatches = await Batch.find({ _id: { $in: validBatchObjectIds } }).lean();
         const authorizedIdentifiers = [...explicitCourses];
 
         activeBatches.forEach(b => {
@@ -72,55 +102,59 @@ exports.syncMultiBatchLMS = async (req, res) => {
         });
 
         const searchTerms = [...new Set(authorizedIdentifiers.filter(Boolean).map(t => t.trim().toLowerCase()).filter(t => t.length > 0))];
-        const materialRegexOrQuery = searchTerms.map(term => ({ course: new RegExp(term.replace(/[-\/\\^$*+?.()|[\]{}]/g, '\\$&'), 'i') }));
         
+        // [SECURITY] Safely escape all regex terms to prevent ReDoS CPU spikes
+        const safeSearchRegexes = searchTerms.map(t => new RegExp(escapeRegex(t), 'i'));
+        const materialRegexOrQuery = safeSearchRegexes.map(regex => ({ course: regex }));
+        
+        // [OPTIMIZED] Added .lean() to prevent memory bloat when loading hundreds of lectures
         const [lectures, materials] = await Promise.all([
-            Lecture.find({ $or: [{ batchId: { $in: validBatchObjectIds } }, ...searchTerms.map(t => ({ course: new RegExp(t, 'i') })), ...searchTerms.map(t => ({ title: new RegExp(t, 'i') }))], isCancelled: { $ne: true } })
-                .populate('batchId', 'batchCode startTime endTime'),
+            Lecture.find({ 
+                $or: [
+                    { batchId: { $in: validBatchObjectIds } }, 
+                    ...safeSearchRegexes.map(regex => ({ course: regex })), 
+                    ...safeSearchRegexes.map(regex => ({ title: regex }))
+                ], 
+                isCancelled: { $ne: true } 
+            })
+            .populate('batchId', 'batchCode startTime endTime')
+            .lean(),
             Material.find(searchTerms.length > 0 ? { $or: materialRegexOrQuery } : {})
-                .select('-file.data').sort({ createdAt: -1 })
+            .select('-file.data').sort({ createdAt: -1 }).lean()
         ]);
 
         res.json({ success: true, data: { lectures, materials } });
     } catch (err) {
+        console.error("Aggregation Failed:", err);
         res.status(500).json({ success: false, message: "Aggregation failed" });
     }
 };
 
-// --- 5. SECURE WATERMARKED STREAMING ---
+// --- 5. SECURE FAST STREAMING (OPTIMIZED) ---
+// Since the watermark is now applied on upload, downloading is instant and O(1) CPU cost.
 exports.downloadMaterial = async (req, res) => {
     try {
-        const material = await Material.findById(req.params.id);
+        const material = await Material.findById(req.params.id).select('file').lean();
         if (!material || !material.file || !material.file.data) return res.status(404).json({ success: false, message: "Resource not found" });
 
-        const pdfBytes = new Uint8Array(material.file.data.buffer || material.file.data);
-        const pdfDoc = await PDFDocument.load(pdfBytes);
-        const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-        
-        pdfDoc.getPages().forEach(page => {
-            const { width, height } = page.getSize();
-            page.drawText('EXPERT COMPUTER ACADEMY', {
-                x: width * 0.1,
-                y: height * 0.2,
-                size: width / 15,
-                font: font,
-                opacity: 0.2,
-                rotate: degrees(30)
-            });
+        res.set({ 
+            'Content-Type': material.file.contentType || 'application/pdf', 
+            'Content-Disposition': `inline; filename="${material.file.fileName || 'document.pdf'}"`, 
+            'Cache-Control': 'no-store' 
         });
-
-        const pdfData = await pdfDoc.save();
-        res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline', 'Cache-Control': 'no-store' });
-        res.send(Buffer.from(pdfData));
+        
+        // Stream buffer directly, zero CPU processing required
+        res.send(material.file.data.buffer || material.file.data);
     } catch (err) {
-        console.error("PDF Process Error:", err);
+        console.error("PDF Download Error:", err);
         res.status(500).json({ success: false, message: "Failed to process resource" });
     }
 };
 
 exports.getAllLectures = async (req, res) => {
     try {
-        const lectures = await Lecture.find({}).sort({ createdAt: -1 });
+        // [OPTIMIZED] Added .lean()
+        const lectures = await Lecture.find({}).sort({ createdAt: -1 }).lean();
         res.status(200).json({ success: true, data: lectures });
     } catch (error) {
         console.error("Error fetching lectures:", error);
@@ -138,74 +172,43 @@ exports.deleteMaterial = async (req, res) => {
     }
 };
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
 exports.handleStudentChat = async (req, res) => {
     try {
         const { message } = req.body;
 
-        if (!message) {
+        // [SECURITY] Truncate message to prevent Token Exhaustion and API Abuse
+        const safeMessage = typeof message === 'string' ? message.substring(0, 500) : "";
+
+        if (!safeMessage) {
             return res.status(400).json({ success: false, error: "Message is required." });
         }
 
-        console.log(`[AI] Processing student query: "${message}"`);
+        const wantsDiagram = /(diagram|image|picture|visual|draw|graph|chart|architecture)/i.test(safeMessage);
 
-        // 1. SMART DETECTION: Check if the student wants to generate an image
-        const wantsDiagram = /(diagram|image|picture|visual|draw|graph|chart|architecture|generate)/i.test(message);
-
-        // 2. Start the Tavily live research for the text explanation
-        const tavilyPromise = axios.post('https://api.tavily.com/search', {
+        const tavilyResponse = await axios.post('https://api.tavily.com/search', {
             api_key: process.env.TAVILY_API_KEY,
-            query: message,
+            query: safeMessage,
             search_depth: "basic",
             include_answer: true, 
-            include_images: false, // Turn off scraping, we are generating our own now!
+            include_images: wantsDiagram, 
             max_results: 3
         });
 
-        let aiImages = [];
-
-        // 3. If an image is requested, GENERATE it using Google Imagen 3 simultaneously
-        if (wantsDiagram) {
-            try {
-                console.log("[AI] Generating custom educational image...");
-                
-                // FIXED: Use generateContent to bypass the Enterprise restriction
-                const imgResponse = await ai.models.generateContent({
-                    model: 'gemini-2.5-flash-image', // <-- Updated to the active GA model
-                    contents: message
-                });
-                
-                // FIXED: Extract the Base64 image data correctly from the new response format
-                const imagePart = imgResponse.candidates[0].content.parts.find(p => p.inlineData);
-                
-                if (imagePart && imagePart.inlineData) {
-                    const base64Data = imagePart.inlineData.data;
-                    const mimeType = imagePart.inlineData.mimeType || 'image/jpeg';
-                    aiImages.push(`data:${mimeType};base64,${base64Data}`);
-                }
-            } catch (imgErr) {
-                console.error("Image Generation Error:", imgErr.message);
-                // We don't crash the whole chat if the image fails; the student still gets text
-            }
-        }
-
-        // 4. Wait for Tavily to finish getting the text answer
-        const response = await tavilyPromise;
-        let aiResponse = response.data.answer;
+        let aiResponse = tavilyResponse.data.answer;
 
         if (!aiResponse) {
-            if (response.data.results && response.data.results.length > 0) {
+            if (tavilyResponse.data.results && tavilyResponse.data.results.length > 0) {
                 aiResponse = "I couldn't formulate a direct answer, but here is what I found:\n\n" + 
-                             response.data.results.map((r, index) => `${index + 1}. ${r.content}`).join("\n\n");
+                             tavilyResponse.data.results.map((r, index) => `${index + 1}. ${r.content}`).join("\n\n");
             } else {
                 aiResponse = wantsDiagram 
-                    ? "Here is the visual representation you requested!" 
+                    ? "Here is the visual representation I found for you." 
                     : "I'm sorry, but I couldn't find accurate information regarding that topic in my live database.";
             }
         }
 
-        // 5. Return both the researched text and the generated image to the frontend
+        let aiImages = tavilyResponse.data.images || [];
+
         return res.status(200).json({ 
             success: true, 
             response: aiResponse,
@@ -218,5 +221,22 @@ exports.handleStudentChat = async (req, res) => {
             success: false, 
             error: "The AI Engine is currently experiencing high load. Please try again." 
         });
+    }
+};
+
+
+// --- ADMIN ACTION: DELETE LECTURE ---
+exports.deleteLecture = async (req, res) => {
+    try {
+        const deletedLecture = await Lecture.findByIdAndDelete(req.params.id);
+        
+        if (!deletedLecture) {
+            return res.status(404).json({ success: false, message: "Lecture not found." });
+        }
+        
+        res.json({ success: true, message: "Lecture permanently removed." });
+    } catch (err) {
+        console.error("Delete Lecture Error:", err.message);
+        res.status(500).json({ success: false, message: "Failed to delete lecture." });
     }
 };

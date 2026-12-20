@@ -1,157 +1,106 @@
-// controllers/aiInteractionController.js
-const axios = require('axios');
-const Student = require('../models/student');
-const AuditLog = require('../models/AuditLog');
-const { sendWhatsAppMessage } = require('../services/whatsappService');
+const crypto = require('crypto');
+const { publishOmniEvent } = require('../services/queueService');
 
-// --- INTERNAL AI GENERATOR HELPER ---
-async function generateAIResponse(prompt) {
-    try {
-        const response = await axios.post(
-            'https://openrouter.ai/api/v1/chat/completions',
-            {
-                model: "openrouter/free",
-                messages: [
-                    { role: "system", content: "You are the automated Social Media Manager for Expert Computer Academy. Keep responses concise, highly professional, encouraging, and free of emojis unless requested. Output raw text only, no markdown." },
-                    { role: "user", content: prompt }
-                ],
-                temperature: 0.3
-            },
-            { headers: { "Authorization": `Bearer ${process.env.OPENROUTER_API_KEY}` } }
-        );
-        return response.data.choices?.[0]?.message?.content || "";
-    } catch (error) {
-        console.error("AI Generation Error:", error?.response?.data || error.message);
-        return null;
+// --- 1. META ENGINE WEBHOOK (INSTAGRAM & FACEBOOK) ---
+
+// A. Meta Handshake (Required for Developer Console Setup)
+exports.verifyMetaWebhook = (req, res) => {
+    const mode = req.query['hub.mode'];
+    const token = req.query['hub.verify_token'];
+    const challenge = req.query['hub.challenge'];
+
+    // Verify the token matches your environment variable
+    if (mode === 'subscribe' && token === process.env.META_VERIFY_TOKEN) {
+        console.log("✅ Meta Webhook Verified.");
+        return res.status(200).send(challenge);
+    } else {
+        return res.sendStatus(403);
     }
-}
+};
 
-// --- 1. META ENGINE (INSTAGRAM & FACEBOOK COMMENTS) ---
-exports.processMetaComment = async (payload) => {
+// B. Secure Meta Payload Processing
+exports.processMetaComment = (req, res) => {
     try {
-        // Determine platform and extract data
-        const isInstagram = payload.object === 'instagram';
-        const entry = payload.entry?.[0];
-        const changes = entry?.changes?.[0]?.value;
-        
-        if (!changes || changes.item !== 'comment' || changes.verb !== 'add') return;
+        const payload = req.body;
+        const signature = req.headers['x-hub-signature-256'];
 
-        const commentId = changes.id;
-        const commentText = changes.text;
-        const senderId = changes.from?.id;
-
-        // Ensure we don't reply to the Academy's own comments
-        if (senderId === process.env.META_PAGE_ID || senderId === process.env.IG_ACCOUNT_ID) return;
-
-        // Generate the AI Responses
-        const publicReply = await generateAIResponse(`A user just commented "${commentText}" on our post. Generate a friendly, 1-sentence public reply acknowledging them and telling them to check their DMs.`);
-        const privateDM = await generateAIResponse(`A user commented "${commentText}". Generate a short private direct message introducing Expert Computer Academy, offering to answer questions, and asking for their WhatsApp number for a syllabus link.`);
-
-        if (!publicReply || !privateDM) return;
-
-        const headers = { Authorization: `Bearer ${process.env.FB_PAGE_ACCESS_TOKEN}` };
-
-        // Platform-Specific Execution
-        if (isInstagram) {
-            // Public Reply to IG Comment
-            await axios.post(`https://graph.facebook.com/v19.0/${commentId}/replies`, 
-                { message: publicReply }, { headers }
-            );
-
-            // Private DM via IG
-            await axios.post(`https://graph.facebook.com/v19.0/${process.env.IG_ACCOUNT_ID}/messages`, 
-                { recipient: { comment_id: commentId }, message: { text: privateDM } }, { headers }
-            );
-        } else {
-            // Public Reply to FB Comment
-            await axios.post(`https://graph.facebook.com/v19.0/${commentId}/comments`, 
-                { message: publicReply }, { headers }
-            );
-
-            // Private DM via FB Page (Using senderId PSID)
-            await axios.post(`https://graph.facebook.com/v19.0/me/messages`, 
-                { 
-                    recipient: { id: senderId }, 
-                    messaging_type: "RESPONSE",
-                    message: { text: privateDM } 
-                }, 
-                { headers }
-            );
+        // SECURITY: Verify Payload Origin (Prevents AI Billing DDoS)
+        if (!signature) {
+            console.warn("Unauthorized Meta Webhook Attempt: Missing Signature");
+            return res.sendStatus(401);
         }
 
-        await AuditLog.create({ 
-            action: `${isInstagram ? 'Instagram' : 'Facebook'} Auto-Reply Sent`, 
-            performedBy: "OMNI-AGENT", 
-            targetName: changes.from?.username || changes.from?.name || "Social User" 
+        const expectedSignature = 'sha256=' + crypto
+            .createHmac('sha256', process.env.META_APP_SECRET)
+            .update(JSON.stringify(payload))
+            .digest('hex');
+
+        if (signature !== expectedSignature) {
+            console.warn("Unauthorized Meta Webhook Attempt: Signature Mismatch");
+            return res.sendStatus(401);
+        }
+
+        // 1. Acknowledge Receipt IMMEDIATELY (Meta requires < 20 seconds)
+        res.status(200).send('EVENT_RECEIVED');
+
+        // 2. TRUE Fire-and-Forget Queue Dispatch (No 'await')
+        publishOmniEvent('meta-comment', payload).catch(err => {
+            console.error("Meta Queue Push Failed:", err.message);
         });
 
     } catch (error) {
-        console.error("Meta Processing Error:", error?.response?.data || error.message);
+        console.error("Meta Webhook Error:", error.message);
+        if (!res.headersSent) res.sendStatus(500);
     }
 };
 
-// --- 2. GOOGLE ENGINE (BUSINESS REVIEWS) ---
-exports.processGoogleReview = async (payload) => {
+// --- 2. GOOGLE ENGINE WEBHOOK (BUSINESS REVIEWS) ---
+exports.processGoogleReview = (req, res) => {
     try {
-        // Google Pub/Sub sends data as a base64 encoded string
-        const decodedData = Buffer.from(payload.message.data, 'base64').toString('utf-8');
-        const event = JSON.parse(decodedData);
-
-        const locationName = event.locationName;
-        const reviewName = event.reviewName; 
-        const review = event.review;
-
-        if (!review || review.comment === undefined) return;
-
-        // Generate SEO-optimized reply via AI
-        const aiPrompt = `A student left a ${review.starRating} star review saying: "${review.comment}". Generate a polite, professional reply from the Director of Expert Computer Academy thanking them. If the review is negative, apologize and ask them to contact the front desk.`;
-        const generatedReply = await generateAIResponse(aiPrompt);
-
-        if (!generatedReply) return;
-
-        // Push reply to Google Business Profile API
-        await axios.put(`https://mybusiness.googleapis.com/v4/${reviewName}/reply`, 
-            { comment: generatedReply },
-            { headers: { Authorization: `Bearer ${process.env.GOOGLE_ACCESS_TOKEN}` } }
-        );
-
-        await AuditLog.create({ action: "Google Review Replied", performedBy: "OMNI-AGENT", targetName: review.reviewer?.displayName || "Reviewer" });
-
-    } catch (error) {
-        console.error("Google Processing Error:", error.message);
-    }
-};
-
-// --- 3. JUSTDIAL ENGINE (LIVE LEAD TO WHATSAPP) ---
-exports.processJustdialLead = async (payload) => {
-    try {
-        const { name, mobile, email, category } = payload;
+        const payload = req.body;
         
-        if (!mobile) return;
+        // SECURITY: Google Pub/Sub sends a verification token in the query or body
+        const token = req.query.token || payload.message?.attributes?.token;
+        if (token !== process.env.GOOGLE_WEBHOOK_TOKEN) {
+            return res.sendStatus(401);
+        }
 
-        // Format number to ensure country code
-        let formattedPhone = mobile.replace(/[^0-9+]/g, '');
-        if (formattedPhone.length === 10) formattedPhone = `+91${formattedPhone}`;
+        // Acknowledge immediately
+        res.status(200).send('OK');
 
-        // Instantly register the lead in the ecosystem
-        await Student.create({
-            name: name || "Justdial Lead",
-            phone: formattedPhone,
-            email: email || "",
-            leadStatus: "New",
-            isAiControlled: true, 
-            source: "Justdial"
+        // Detached background push
+        publishOmniEvent('google-review', payload).catch(err => {
+            console.error("Google Queue Push Failed:", err.message);
         });
 
-        // Generate contextual WhatsApp intro
-        const introMessage = `Hi ${name || 'there'}! 👋 This is the AI Admissions Desk at Expert Computer Academy. We received your inquiry via Justdial regarding ${category || 'our computer courses'}. How can we assist you today? We can provide batch timings, syllabus PDFs, or fee structures!`;
+    } catch (error) {
+        console.error("Google Webhook Error:", error.message);
+        if (!res.headersSent) res.sendStatus(500);
+    }
+};
 
-        // Fire WhatsApp message via existing service
-        await sendWhatsAppMessage(formattedPhone, introMessage);
+// --- 3. JUSTDIAL ENGINE WEBHOOK (LIVE LEADS) ---
+exports.processJustdialLead = (req, res) => {
+    try {
+        const payload = req.body;
+        const sourceIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress;
 
-        await AuditLog.create({ action: "Justdial Lead Captured", performedBy: "OMNI-AGENT", targetName: name || formattedPhone });
+        // SECURITY: Justdial doesn't use HMAC, but requires IP Allowlisting or a custom header
+        const validHeader = req.headers['x-justdial-auth'];
+        if (validHeader !== process.env.JUSTDIAL_AUTH_KEY) {
+            return res.status(401).json({ success: false, message: "Unauthorized Source" });
+        }
+
+        // Acknowledge immediately
+        res.status(200).json({ success: true, message: "Lead captured" });
+
+        // Detached background push
+        publishOmniEvent('justdial-lead', payload).catch(err => {
+            console.error("Justdial Queue Push Failed:", err.message);
+        });
 
     } catch (error) {
-        console.error("Justdial Processing Error:", error.message);
+        console.error("Justdial Webhook Error:", error.message);
+        if (!res.headersSent) res.sendStatus(500);
     }
 };

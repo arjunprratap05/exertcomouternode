@@ -1,51 +1,91 @@
 // controllers/authController.js
-const nodemailer = require('nodemailer');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs'); 
 const jwt = require('jsonwebtoken'); 
 const Student = require('../models/student'); 
-const AuditLog = require('../models/AuditLog'); 
-const Otp = require('../models/Otp'); // Import the new OTP model
+const Otp = require('../models/Otp'); 
 
-// --- VERCEL-READY TRANSPORTER ---
-const transporter = nodemailer.createTransport({
-    host: 'smtp.gmail.com',
-    port: 465,
-    secure: true, 
-    auth: {
-        user: process.env.EMAIL_USER,
-        pass: process.env.EMAIL_PASS 
-    },
-    connectionTimeout: 10000,
-    socketTimeout: 10000
-});
+const { 
+    redisConnection, 
+    publishAuditLog, 
+    publishOtpEmailJob 
+} = require('../services/queueService');
 
-const sendOTPEmail = async (email, otp) => {
-    const mailOptions = {
-        from: `"Expert Academy" <${process.env.EMAIL_USER}>`,
-        to: email,
-        subject: "Verification Token - Expert Academy",
-        html: `<div style="font-family: Arial; padding: 20px; border: 1px solid #eee; border-radius: 10px;">
-                <h2 style="color: #1A5F7A;">Security Verification</h2>
-                <p>Your OTP is: <b style="color: #F37021; font-size: 24px;">${otp}</b></p>
-                <p style="font-size: 12px; color: gray;">This code is valid for 5 minutes.</p>
-               </div>`
-    };
-    return transporter.sendMail(mailOptions);
-};
+// ============================================================================
+// SECURITY ALGORITHMS 
+// ============================================================================
+
+function hashOTP(otp) {
+    return crypto.createHash('sha256').update(String(otp)).digest('hex');
+}
+
+function verifyConstantTime(inputOtp, storedHash) {
+    if (!inputOtp || !storedHash) return false;
+    const inputHash = hashOTP(inputOtp);
+    const bufA = Buffer.from(inputHash, 'hex');
+    const bufB = Buffer.from(storedHash, 'hex');
+    if (bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function checkBruteForceLock(identifier) {
+    try {
+        const attempts = await redisConnection.get(`auth:lock:${identifier}`);
+        return attempts && Number(attempts) >= 5;
+    } catch {
+        return false;
+    }
+}
+
+async function recordFailedAttempt(identifier) {
+    try {
+        const key = `auth:lock:${identifier}`;
+        const count = await redisConnection.incr(key);
+        if (count === 1) {
+            await redisConnection.expire(key, 15 * 60); 
+        }
+        return count;
+    } catch {
+        return 0;
+    }
+}
+
+async function clearFailedAttempts(identifier) {
+    try {
+        await redisConnection.del(`auth:lock:${identifier}`);
+    } catch {}
+}
+
+// ============================================================================
+// AUTHENTICATION CONTROLLERS
+// ============================================================================
 
 exports.studentLogin = async (req, res) => {
     try {
         const { registrationId, password } = req.body;
+        if (!registrationId || !password) {
+            return res.status(400).json({ success: false, msg: "Registration ID and Password are required" });
+        }
+
+        const normalizedRegId = registrationId.trim().toUpperCase();
+
+        if (await checkBruteForceLock(normalizedRegId)) {
+            return res.status(429).json({ 
+                success: false, 
+                msg: "Account temporarily locked due to multiple failed login attempts. Try again in 15 minutes." 
+            });
+        }
         
-        // 1. Identity Search (Case-insensitive)
+        // FIX: Replaced dangerous Regex with exact, indexed string matching
         const student = await Student.findOne({ 
-            registrationId: { $regex: new RegExp(`^${registrationId.trim()}$`, 'i') } 
+            registrationId: normalizedRegId 
         });
 
-        if (!student) return res.status(401).json({ success: false, msg: "Student Identity not found" });
+        if (!student) {
+            await recordFailedAttempt(normalizedRegId);
+            return res.status(401).json({ success: false, msg: "Student Identity not found" });
+        }
 
-        // 2. PORTAL GUARD: Check if Admin has flipped the "isPortalActive" switch
         if (!student.isPortalActive) {
             return res.status(403).json({ 
                 success: false, 
@@ -53,11 +93,17 @@ exports.studentLogin = async (req, res) => {
             });
         }
         
-        // 3. Credential Verification
         const isMatch = await bcrypt.compare(password, student.password);
-        if (!isMatch) return res.status(401).json({ success: false, msg: "Security Credentials Invalid" });
+        if (!isMatch) {
+            const fails = await recordFailedAttempt(normalizedRegId);
+            return res.status(401).json({ 
+                success: false, 
+                msg: `Security Credentials Invalid (${Math.max(0, 5 - fails)} attempts remaining)` 
+            });
+        }
 
-        // 4. GENERATE SYNC-AWARE TOKEN
+        await clearFailedAttempts(normalizedRegId);
+
         const token = jwt.sign(
             { 
                 id: student._id, 
@@ -69,15 +115,19 @@ exports.studentLogin = async (req, res) => {
             { expiresIn: '24h' }
         );
 
-        // Remove sensitive data before sending student object
         const studentData = student.toObject();
         delete studentData.password;
 
-        res.json({ 
-            success: true, 
-            token, 
-            student: studentData 
+        redisConnection.set(`student:profile:${student._id}`, JSON.stringify(studentData), 'EX', 1800).catch(() => {});
+
+        publishAuditLog({
+            action: 'STUDENT_LOGIN',
+            performedBy: 'STUDENT',
+            targetName: student.name,
+            details: `Logged into ERP Portal (${student.registrationId})`
         });
+
+        res.json({ success: true, token, student: studentData });
 
     } catch (error) {
         console.error("Login_System_Failure:", error);
@@ -88,53 +138,72 @@ exports.studentLogin = async (req, res) => {
 exports.sendOTP = async (req, res) => {
     try {
         const { email } = req.body;
-        if (!email) {
-            return res.status(400).json({ success: false, msg: "Email required" });
+        if (!email) return res.status(400).json({ success: false, msg: "Email required" });
+
+        const cleanEmail = email.toLowerCase().trim();
+
+        const otp = crypto.randomInt(100000, 999999).toString();
+        const hashedOtp = hashOTP(otp);
+
+        try {
+            await redisConnection.set(`otp:verify:${cleanEmail}`, hashedOtp, 'EX', 300);
+            await clearFailedAttempts(`otp:${cleanEmail}`);
+        } catch (redisErr) {
+            const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+            await Otp.findOneAndUpdate(
+                { email: cleanEmail },
+                { otp, expiresAt },
+                { upsert: true, new: true }
+            );
         }
 
-        // 1. Generate secure OTP
-        const otp = crypto.randomInt(100000, 999999).toString();
-        const expiresAt = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes expiration
-
-        // 2. Perform database operations efficiently
-        // Using upsert or concurrent delete/create saves round-trip overhead
-        await Promise.all([
-            Otp.deleteMany({ email }),
-            Otp.create({ email, otp, expiresAt })
-        ]);
-
-        // 3. Send email asynchronously or await depending on your reliability needs.
-        // Awaiting guarantees delivery success before responding, but keeping 
-        // the email payload lightweight ensures minimal latency.
-        await sendOTPEmail(email, otp);
+        await publishOtpEmailJob({
+            email: cleanEmail,
+            otp,
+            type: 'REGISTRATION_VERIFY'
+        });
 
         return res.status(200).json({ success: true, msg: "OTP Sent" });
     } catch (error) {
-        console.error("OTP Email Error:", error);
-        return res.status(500).json({ 
-            success: false, 
-            msg: "Email failed",
-            reason: error.message 
-        });
+        console.error("OTP Dispatch Error:", error);
+        return res.status(500).json({ success: false, msg: "Email dispatch failed" });
     }
 };
 
 exports.verifyOTP = async (req, res) => {
     try {
         const { email, otp } = req.body;
-        
-        // Fetch OTP from MongoDB
-        const record = await Otp.findOne({ email });
+        if (!email || !otp) return res.status(400).json({ success: false, msg: "Email and OTP required" });
 
-        if (record && record.otp === otp) {
-            // Delete OTP after successful verification
-            await Otp.deleteOne({ _id: record._id }); 
+        const cleanEmail = email.toLowerCase().trim();
+
+        if (await checkBruteForceLock(`otp:${cleanEmail}`)) {
+            return res.status(429).json({ success: false, msg: "Too many invalid OTP attempts. Please request a new OTP after 15 minutes." });
+        }
+
+        const storedRedisHash = await redisConnection.get(`otp:verify:${cleanEmail}`);
+        
+        if (storedRedisHash) {
+            if (verifyConstantTime(otp, storedRedisHash)) {
+                await redisConnection.del(`otp:verify:${cleanEmail}`);
+                await clearFailedAttempts(`otp:${cleanEmail}`);
+                return res.status(200).json({ success: true, msg: "Verified" });
+            } else {
+                await recordFailedAttempt(`otp:${cleanEmail}`);
+                return res.status(400).json({ success: false, msg: "Invalid or expired OTP" });
+            }
+        }
+
+        const record = await Otp.findOne({ email: cleanEmail });
+        if (record && record.otp === String(otp).trim()) {
+            await Otp.deleteOne({ _id: record._id });
+            await clearFailedAttempts(`otp:${cleanEmail}`);
             return res.status(200).json({ success: true, msg: "Verified" });
         }
-        
+
+        await recordFailedAttempt(`otp:${cleanEmail}`);
         res.status(400).json({ success: false, msg: "Invalid or expired OTP" });
     } catch (error) {
-        console.error("Verify OTP Error:", error);
         res.status(500).json({ success: false });
     }
 };
@@ -142,65 +211,103 @@ exports.verifyOTP = async (req, res) => {
 exports.forgotPasswordRequest = async (req, res) => {
     try {
         const { registrationId } = req.body;
+        if (!registrationId) return res.status(400).json({ success: false, msg: "Registration ID required" });
         
+        const normalizedRegId = registrationId.trim().toUpperCase();
+
+        // FIX: Exact string match, no regex injection
         const student = await Student.findOne({ 
-            registrationId: { $regex: new RegExp(`^${registrationId.trim()}$`, 'i') } 
+            registrationId: normalizedRegId 
         });
 
-        if (!student) {
-            return res.status(404).json({ success: false, msg: "Registration ID not found" });
+        if (!student || !student.email) {
+            return res.status(404).json({ success: false, msg: "Registration ID or registered email not found" });
         }
 
+        const cleanEmail = student.email.toLowerCase().trim();
         const otp = crypto.randomInt(100000, 999999).toString();
-        
-        // Save to MongoDB
-        await Otp.deleteMany({ email: student.email });
-        await Otp.create({ email: student.email, otp });
+        const hashedOtp = hashOTP(otp);
 
-        await transporter.sendMail({
-            from: `"Expert Academy" <${process.env.EMAIL_USER}>`,
-            to: student.email,
-            subject: "Password Reset OTP",
-            html: `<div style="font-family: sans-serif; padding: 20px; border: 1px solid #eee;">
-                    <h2>Expert Academy Password Reset</h2>
-                    <p>Your OTP is: <b style="font-size: 24px; color: #F37021;">${otp}</b></p>
-                    <p>This code expires in 5 minutes.</p>
-                   </div>`
+        try {
+            await redisConnection.set(`otp:reset:${cleanEmail}`, hashedOtp, 'EX', 300);
+            await clearFailedAttempts(`otp:reset:${cleanEmail}`);
+        } catch {
+            await Otp.findOneAndUpdate(
+                { email: cleanEmail },
+                { otp, expiresAt: new Date(Date.now() + 5 * 60 * 1000) },
+                { upsert: true }
+            );
+        }
+
+        await publishOtpEmailJob({
+            email: cleanEmail,
+            otp,
+            type: 'PASSWORD_RESET'
         });
 
         res.json({ success: true, msg: "OTP sent to your registered email" });
     } catch (error) {
-        console.error("Forgot Pass Error:", error);
-        res.status(500).json({ success: false, msg: "Failed to send email" });
+        res.status(500).json({ success: false, msg: "Failed to dispatch reset email" });
     }
 };
 
 exports.resetPasswordWithOTP = async (req, res) => {
     try {
         const { registrationId, otp, newPassword } = req.body;
+        if (!registrationId || !otp || !newPassword) {
+            return res.status(400).json({ success: false, msg: "All fields are required" });
+        }
 
+        const normalizedRegId = registrationId.trim().toUpperCase();
+
+        // FIX: Exact string match, no regex injection
         const student = await Student.findOne({ 
-            registrationId: { $regex: new RegExp(`^${registrationId.trim()}$`, 'i') } 
+            registrationId: normalizedRegId 
         });
 
         if (!student) return res.status(404).json({ success: false, msg: "Student not found" });
 
-        // Verify against MongoDB
-        const record = await Otp.findOne({ email: student.email });
-        
-        if (!record || record.otp !== otp) {
+        const cleanEmail = student.email.toLowerCase().trim();
+
+        if (await checkBruteForceLock(`otp:reset:${cleanEmail}`)) {
+            return res.status(429).json({ success: false, msg: "Too many failed reset attempts. Try again later." });
+        }
+
+        let isOtpValid = false;
+        const storedRedisHash = await redisConnection.get(`otp:reset:${cleanEmail}`);
+
+        if (storedRedisHash) {
+            isOtpValid = verifyConstantTime(otp, storedRedisHash);
+            if (isOtpValid) await redisConnection.del(`otp:reset:${cleanEmail}`);
+        } else {
+            const record = await Otp.findOne({ email: cleanEmail });
+            if (record && record.otp === String(otp).trim()) {
+                isOtpValid = true;
+                await Otp.deleteOne({ _id: record._id });
+            }
+        }
+
+        if (!isOtpValid) {
+            await recordFailedAttempt(`otp:reset:${cleanEmail}`);
             return res.status(400).json({ success: false, msg: "Invalid or expired OTP" });
         }
 
         student.password = await bcrypt.hash(newPassword, 10);
         await student.save();
         
-        // Clean up MongoDB
-        await Otp.deleteOne({ _id: record._id });
+        await clearFailedAttempts(`otp:reset:${cleanEmail}`);
+        await clearFailedAttempts(normalizedRegId);
+        redisConnection.del(`student:profile:${student._id}`).catch(() => {});
+
+        publishAuditLog({
+            action: 'PASSWORD_RESET',
+            performedBy: 'STUDENT',
+            targetName: student.name,
+            details: `Password reset via OTP (${student.registrationId})`
+        });
 
         res.json({ success: true, msg: "Password updated successfully" });
     } catch (error) {
-        console.error("Password Reset Error:", error);
         res.status(500).json({ success: false, msg: "Reset failed" });
     }
 };
@@ -209,12 +316,16 @@ exports.studentLogout = async (req, res) => {
     try {
         const { studentId } = req.body;
         
-        await AuditLog.create({
+        publishAuditLog({
             action: 'LOGOUT',
             performedBy: 'STUDENT',
-            targetId: studentId,
+            targetName: studentId || 'Student',
             details: 'Student logged out of the ERP portal'
         });
+
+        if (studentId) {
+            redisConnection.del(`student:profile:${studentId}`).catch(() => {});
+        }
 
         res.json({ success: true, msg: "Logged out successfully" });
     } catch (error) {
@@ -224,8 +335,23 @@ exports.studentLogout = async (req, res) => {
 
 exports.getStudentProfile = async (req, res) => {
     try {
-        const student = await Student.findById(req.user.id).select('-password');
-        res.json({ success: true, student });
+        const studentId = req.user.id;
+        const CACHE_KEY = `student:profile:${studentId}`;
+
+        try {
+            const cachedProfile = await redisConnection.get(CACHE_KEY);
+            if (cachedProfile) {
+                return res.json({ success: true, student: JSON.parse(cachedProfile), cached: true });
+            }
+        } catch {}
+
+        // Use .lean() since we are only serving data to the frontend, not mutating it
+        const student = await Student.findById(studentId).select('-password').lean();
+        if (!student) return res.status(404).json({ success: false, msg: "Student not found" });
+
+        redisConnection.set(CACHE_KEY, JSON.stringify(student), 'EX', 1800).catch(() => {});
+
+        res.json({ success: true, student, cached: false });
     } catch (err) {
         res.status(500).json({ success: false });
     }
